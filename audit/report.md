@@ -119,6 +119,8 @@ Project Free mới, trống (`Postgres 17.12`). Lúc tạo project tôi **bật*
 - **Export trùng từng dòng với PGlite**, cả trước lẫn sau khi sửa: cùng text deparse của policy, cùng grant. `rlscheck` ra đúng 1 Critical, 5 High (exit 1) trước khi sửa, và không còn gì từ medium trở lên (exit 0) sau khi sửa. Hai file export nằm trong `cli/tests/real/` và có test hồi quy riêng.
 - **Default privileges có hai chủ:** `postgres` và `supabase_admin`. `alter default privileges` trong `fix.sql` chỉ sửa được phần của `postgres`, và đó cũng là phần áp cho bảng mà user tạo (SQL Editor và migration chạy dưới `postgres`). Phần của `supabase_admin` chỉ áp cho object do nền tảng tạo. Export giờ bỏ qua phần này, vì user không sửa được và nó cũng không đụng tới bảng của họ.
 - **Mặc định khi tạo project mới đã khác:** "Grant API access to new tables automatically" giờ tắt sẵn. Trên những project như vậy, một bảng tắt RLS mà không có grant thì API chưa chạm tới được. `rlscheck` giờ đọc grant thật: có grant thì báo High, không có thì báo Low.
+- SQL Editor tự hiện cảnh báo khi tạo bảng không có RLS ("Run and enable RLS"). Như vậy Supabase đã chặn được BUG-6 ở bước tạo bảng, trừ khi người dùng bấm bỏ qua. Năm lỗi còn lại không có cảnh báo nào.
+
 ### Exploit qua REST API thật
 
 [test/rest/exploit-rest.mjs](../test/rest/exploit-rest.mjs) bắn 6 exploit qua PostgREST và GoTrue của chính project đó, giống cách một attacker chỉ có publishable key làm. User test là 3 anonymous user (alice, mallory, carol). Họ có role `authenticated` và `auth.uid()` thật, và không ai phải tạo mật khẩu. Tôi bật anonymous sign-ins chỉ trong lúc test rồi tắt lại. Dữ liệu là dữ liệu giả, và script chỉ in status code và số dòng, không in nội dung.
@@ -134,8 +136,6 @@ Project Free mới, trống (`Postgres 17.12`). Lúc tạo project tôi **bật*
 | Đối chứng: alice đọc note của mình, anon đọc posts, anon đăng ký waitlist | chạy | chạy |
 
 Chi tiết đáng ghi: sau khi sửa, PostgREST trả `200` với 0 dòng chứ không trả lỗi, vì RLS lọc dòng một cách im lặng. Chỉ có INSERT vi phạm `with check` mới trả `403`. Vì vậy một app bị chặn sai cũng sẽ không báo lỗi gì: nếu cần, phải kiểm bằng số dòng.
-
-- SQL Editor tự hiện cảnh báo khi tạo bảng không có RLS ("Run and enable RLS"). Như vậy Supabase đã chặn được BUG-6 ở bước tạo bảng, trừ khi người dùng bấm bỏ qua. Năm lỗi còn lại không có cảnh báo nào.
 
 ## Áp dụng và hoàn tác
 
