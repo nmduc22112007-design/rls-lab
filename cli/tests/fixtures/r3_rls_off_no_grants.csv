@@ -1,4 +1,6 @@
 object,kind,detail,roles,using_expr,check_expr,permissive
+"(default S)","(grant anon)","USAGE",,,,
+"(default S)","(grant authenticated)","USAGE",,,,
 "(default f)","(grant anon)","EXECUTE",,,,
 "(default f)","(grant authenticated)","EXECUTE",,,,
 "(default r)","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
@@ -8,6 +10,8 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "admin_settings","(rls)","true",,,,
 "admin_settings","admin_settings: admins only","ALL","{authenticated}","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","PERMISSIVE"
 "audit_log","(rls)","false",,,,
+"audit_log_id_seq","(grant anon)","USAGE",,,,
+"audit_log_id_seq","(grant authenticated)","USAGE",,,,
 "notes","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "notes","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "notes","(rls)","true",,,,
@@ -27,6 +31,8 @@ object,kind,detail,roles,using_expr,check_expr,permissive
   WHERE ((m.team_id = projects.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)))))",,"PERMISSIVE"
 "staff_notes","(grant authenticated)","SELECT",,,,
 "staff_notes","(rls)","false",,,,
+"staff_notes_id_seq","(grant anon)","USAGE",,,,
+"staff_notes_id_seq","(grant authenticated)","USAGE",,,,
 "team_members","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(rls)","true",,,,
@@ -44,3 +50,5 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "waitlist","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "waitlist","(rls)","true",,,,
 "waitlist","waitlist: anyone can sign up","INSERT","{anon,authenticated}",,"true","PERMISSIVE"
+"waitlist_id_seq","(grant anon)","USAGE",,,,
+"waitlist_id_seq","(grant authenticated)","USAGE",,,,

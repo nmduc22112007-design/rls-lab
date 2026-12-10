@@ -1,4 +1,6 @@
 object,kind,detail,roles,using_expr,check_expr,permissive
+"(default S)","(grant anon)","USAGE",,,,
+"(default S)","(grant authenticated)","USAGE",,,,
 "(default f)","(grant anon)","EXECUTE",,,,
 "(default f)","(grant authenticated)","EXECUTE",,,,
 "(default r)","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
@@ -10,6 +12,8 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "activity_2026","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "activity_2026","(rls)","true",,,,
 "activity_2026","activity: owner","SELECT","{authenticated}","(owner_id = ( SELECT auth.uid() AS uid))",,"PERMISSIVE"
+"activity_id_seq","(grant anon)","USAGE",,,,
+"activity_id_seq","(grant authenticated)","USAGE",,,,
 "admin_settings","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "admin_settings","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "admin_settings","(rls)","true",,,,
@@ -48,3 +52,5 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "waitlist","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "waitlist","(rls)","true",,,,
 "waitlist","waitlist: anyone can sign up","INSERT","{anon,authenticated}",,"true","PERMISSIVE"
+"waitlist_id_seq","(grant anon)","USAGE",,,,
+"waitlist_id_seq","(grant authenticated)","USAGE",,,,
