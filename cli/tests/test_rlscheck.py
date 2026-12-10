@@ -1,0 +1,260 @@
+"""rlscheck against the lab and against red-team variants (cli/tests/variants/*.sql, applied on the fixed lab).
+Every MISSED variant was proven exploitable in PGlite before it became a test; every SAFE one was proven to block
+the attack. Run: python -m unittest discover -s cli/tests"""
+import csv
+import io
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import rlscheck  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+LAB_MATRIX = HERE.parents[1] / 'audit' / 'access-matrix.toml'
+ALL = ('select', 'insert', 'update', 'delete')
+
+
+def analyze(name):
+    matrix = HERE / 'variants' / f'{name}.toml'
+    return rlscheck.analyze(rlscheck.load_export(HERE / 'fixtures' / f'{name}.csv'),
+                            rlscheck.load_matrix(matrix if matrix.exists() else LAB_MATRIX))
+
+
+def serious(findings):
+    """(severity, table, commands) for everything at medium or above."""
+    return {(f.severity, f.table, tuple(f.commands)) for f in findings
+            if rlscheck.SEVERITIES.index(f.severity) <= rlscheck.SEVERITIES.index('medium')}
+
+
+def text(findings, severity):
+    return ' '.join(f.problem for f in findings if f.severity == severity)
+
+
+def exit_code(*argv):
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        return rlscheck.main([str(a) for a in argv])
+
+
+class TempFiles(unittest.TestCase):
+    def temp(self, suffix, content):
+        f = tempfile.NamedTemporaryFile('wb', suffix=suffix, delete=False)
+        f.write(content.encode('utf-8') if isinstance(content, str) else content)
+        f.close()
+        self.addCleanup(Path(f.name).unlink)
+        return f.name
+
+
+class VulnerableLab(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.findings = analyze('lab-vulnerable')
+
+    def test_finds_exactly_the_six_manual_audit_bugs(self):
+        self.assertEqual(serious(self.findings), {
+            ('critical', 'admin_settings', ALL),    # BUG-5 user_metadata
+            ('high', 'notes', ALL),                 # BUG-1 role instead of owner
+            ('high', 'projects', ('select',)),      # BUG-2 membership not tied to team
+            ('high', 'team_members', ('insert',)),  # BUG-3 self-join
+            ('high', 'waitlist', ALL),              # BUG-6 RLS off
+            ('high', 'posts', ('delete',)),         # BUG-4 delete not owner-bound
+        })
+
+    def test_explains_the_root_cause(self):
+        by_table = {f.table: f.problem for f in self.findings if f.severity in ('critical', 'high')}
+        self.assertIn('only checks that the caller is signed in', by_table['notes'])
+        self.assertIn("not tied to this row's team", by_table['projects'])
+        self.assertIn('user_metadata', by_table['admin_settings'])
+
+    def test_flags_rls_blind_grants_and_sequences(self):
+        low = text(self.findings, 'low')
+        self.assertIn('TRUNCATE', low)
+        self.assertIn('waitlist_id_seq', low)
+
+    def test_exit_code_fails_build(self):
+        self.assertEqual(exit_code(HERE / 'fixtures' / 'lab-vulnerable.csv', LAB_MATRIX), 1)
+
+
+class FixedLab(unittest.TestCase):
+    def test_nothing_at_medium_or_above(self):
+        self.assertEqual(serious(analyze('lab-fixed')), set())
+
+    def test_only_known_leftover_is_maintain_and_default_execute(self):
+        low = text(analyze('lab-fixed'), 'low')
+        self.assertIn('MAINTAIN', low)
+        self.assertNotIn('TRUNCATE', low)
+        self.assertNotIn('waitlist_id_seq', low)
+
+    def test_exit_code_passes(self):
+        self.assertEqual(exit_code(HERE / 'fixtures' / 'lab-fixed.csv', LAB_MATRIX), 0)
+        self.assertEqual(exit_code(HERE / 'fixtures' / 'lab-fixed.csv', LAB_MATRIX, '--fail-on', 'low'), 1)
+
+
+class RealSupabase(unittest.TestCase):
+    """Exports taken on 2026-12-10 from a real Supabase project (Postgres 17.12, "grant API access to new tables"
+    on) after the lab migration, then after fix.sql. They must read exactly like the PGlite fixtures."""
+    def load(self, name):
+        return rlscheck.load_export(HERE / 'real' / f'supabase-{name}.csv')
+
+    def test_same_findings_as_pglite(self):
+        matrix = rlscheck.load_matrix(LAB_MATRIX)
+        for name in ('vulnerable', 'fixed'):
+            with self.subTest(name):
+                real = rlscheck.analyze(self.load(name), matrix)
+                lab = rlscheck.analyze(rlscheck.load_export(HERE / 'fixtures' / f'lab-{name}.csv'), matrix)
+                self.assertEqual([(f.severity, f.table, f.policy, f.commands, f.problem) for f in real],
+                                 [(f.severity, f.table, f.policy, f.commands, f.problem) for f in lab])
+
+    def test_exit_codes(self):
+        self.assertEqual(exit_code(HERE / 'real' / 'supabase-vulnerable.csv', LAB_MATRIX), 1)
+        self.assertEqual(exit_code(HERE / 'real' / 'supabase-fixed.csv', LAB_MATRIX), 0)
+
+
+class MissedByV1(unittest.TestCase):
+    """Round-1 red-team: exploitable variants the first version reported as clean (or too low). Exact match: no extra noise."""
+    EXPECTED = {
+        'view_definer': {('high', 'project_overview', ('select',))},
+        'rpc_definer': {('high', 'get_team_projects()', ())},
+        'or_admin_usermeta': {('critical', 'notes', ALL)},
+        'open_to_anon': {('high', 'profiles', ('select',)), ('high', 'notes', ('select',))},
+        'or_public_write': {('high', 'notes', ('select', 'update', 'delete'))},
+        'or_self_join': {('high', 'team_members', ('insert',))},
+        'member_self_update': {('high', 'team_members', ('update',))},
+        'other_table_owner': {('high', 'notes', ('select',))},
+        'role_on_new_row': {('high', 'team_members', ('insert',))},
+        'delete_any': {('high', 'posts', ('delete',)), ('high', 'notes', ('delete',))},
+    }
+
+    def test_each_variant(self):
+        for name, expected in self.EXPECTED.items():
+            with self.subTest(name):
+                self.assertEqual(serious(analyze(name)), expected)
+
+    def test_messages_name_the_real_cause(self):
+        self.assertIn('inside is_admin()', text(analyze('or_admin_usermeta'), 'critical'))
+        anon = text(analyze('open_to_anon'), 'high')
+        self.assertIn('anon key, no login', anon)
+        self.assertIn('even without logging in', anon)
+        self.assertIn('OR branch `is_public`', text(analyze('or_public_write'), 'high'))
+        self.assertIn('OR branch `user_id = auth.uid()`', text(analyze('or_self_join'), 'high'))
+        self.assertIn("caller's own membership role", text(analyze('role_on_new_row'), 'high'))
+        self.assertIn('including role, team_id', text(analyze('member_self_update'), 'high'))
+
+
+class MissedByV2(unittest.TestCase):
+    """Round-2 red-team: exploitable variants the rewritten rules still missed. Exact match, no extra noise."""
+    EXPECTED = {
+        'r2_profile_role': {('high', 'profiles', ('insert',)), ('high', 'profiles', ('update',))},
+        'r2_signup_trigger': {('critical', 'handle_new_user()', ())},
+        'r2_rpc_json': {('high', 'get_setting()', ()), ('high', 'get_team_projects_json()', ())},
+        'r2_rpc_set_role': {('critical', 'set_account_type()', ())},
+        'r2_or_in_subselect': {('high', 'projects', ('select',))},
+        'r2_case_when': {('high', 'notes', ('select', 'update', 'delete'))},
+        'r2_invoker_view_definer_fn': {('high', 'project_list', ('select',))},
+        'r2_nested_usermeta': {('critical', 'admin_settings', ALL)},
+        'r2_partitioned': {('high', 'activity', ALL)},
+        'r3_rls_off_no_grants': {('high', 'staff_notes', ('select',))},  # audit_log: no grants -> low only
+    }
+
+    def test_each_variant(self):
+        for name, expected in self.EXPECTED.items():
+            with self.subTest(name):
+                self.assertEqual(serious(analyze(name)), expected)
+
+    def test_taint_follows_nested_calls(self):
+        self.assertIn('inside get_my_role()', text(analyze('r2_nested_usermeta'), 'critical'))
+
+
+class Hints(unittest.TestCase):
+    """Hints red-team round 2 applied in PGlite and found broken."""
+    def hint(self, name, table):
+        return ' '.join(f.hint for f in analyze(name) if f.table == table)
+
+    def test_helper_called_by_policies_is_moved_not_revoked(self):
+        h = self.hint('helper_functions', 'is_member_of()')
+        self.assertIn('alter function public.is_member_of(_team_id uuid) set schema private', h)
+        self.assertNotIn('revoke execute on function', h)
+
+    def test_unused_rpc_revoke_names_the_signature(self):
+        self.assertIn('revoke execute on function public.get_team_projects(p_team_id uuid)',
+                      self.hint('rpc_definer', 'get_team_projects()'))
+
+    def test_membership_table_hint_avoids_recursion(self):
+        self.assertIn('private.my_team_ids()', self.hint('or_self_join', 'team_members'))
+
+    def test_sequence_hint_keeps_usage(self):
+        h = self.hint('lab-vulnerable', '(schema)')
+        self.assertIn('revoke select, update on all sequences', h)
+        self.assertIn('alter default privileges revoke execute on functions from public', h)
+
+
+class SafePatterns(unittest.TestCase):
+    """Correct policies the first version flagged HIGH. Function-based ones must surface as REVIEW, not as bugs."""
+    SAFE = ['team_in_forms', 'owner_forms', 'helper_functions', 'owner_or_admin', 'admin_forms', 'odd_names',
+            'service_role_only', 'r2_safe_starter', 'r2_safe_service_role', 'r2_safe_text_owner', 'r2_safe_org_helper']
+
+    def test_nothing_at_medium_or_above(self):
+        for name in self.SAFE:
+            with self.subTest(name):
+                self.assertEqual(serious(analyze(name)), set())
+
+    def test_helpers_are_listed_for_review(self):
+        review = {(f.table, f.policy) for f in analyze('helper_functions') if f.severity == 'review'}
+        self.assertEqual(review, {('projects', 'projects: team members read'), ('teams', 'teams: members read'),
+                                  ('team_members', 'team_members: owners add members')})
+        self.assertIn('has_role()', text(analyze('admin_forms'), 'review'))
+
+
+class BadInput(TempFiles):
+    def test_matrix_errors_are_rejected(self):
+        for bad in ['[tables.notes]\nselect = "owners"\n',          # unknown expectation
+                    '[tables.notes]\nselect = "owner"\n',           # owner without owner_column
+                    '[tables.notes]\nselct = "anyone"\n',           # typo must not silently mean "none"
+                    '[tables]\nnotes = "owner"\n',                  # not a section
+                    '[tables.notes]\nowner_column = 1\nselect = "owner"\n',
+                    '[tables.notes]\nselect = []\n',
+                    '[tables.notes]\nselect = true\n']:
+            with self.subTest(bad), self.assertRaises(rlscheck.InputError):
+                rlscheck.load_matrix(self.temp('.toml', bad))
+
+    def test_lists_and_defaults(self):
+        tables = rlscheck.load_matrix(self.temp('.toml', '[tables.notes]\nowner_column = "owner_id"\n'
+                                                         'select = ["owner", "admin"]\n'
+                                                         '[tables."public.waitlist"]\ninsert = "anyone"\n'))
+        self.assertEqual(tables['notes']['select'], ['owner', 'admin'])
+        self.assertEqual(tables['notes']['delete'], ['none'])
+        self.assertIn('waitlist', tables)
+
+    def test_export_errors_exit_2(self):
+        header = 'object,kind,detail,roles,using_expr,check_expr,permissive\n'
+        for content in ['a,b\n1,2\n', header, 'object,kind,café\n'.encode('cp1252')]:
+            with self.subTest(content):
+                self.assertEqual(exit_code(self.temp('.csv', content), LAB_MATRIX), 2)
+
+    def test_semicolon_csv_with_bom_is_read(self):
+        rows = (HERE / 'fixtures' / 'lab-vulnerable.csv').read_text(encoding='utf-8')
+        out = io.StringIO()
+        csv.writer(out, delimiter=';').writerows(csv.reader(io.StringIO(rows)))
+        found = rlscheck.analyze(rlscheck.load_export(self.temp('.csv', '﻿' + out.getvalue())),
+                                 rlscheck.load_matrix(LAB_MATRIX))
+        self.assertEqual(serious(found), serious(analyze('lab-vulnerable')))
+
+
+class Expressions(unittest.TestCase):
+    def test_split_top_ignores_nested_and_quoted(self):
+        self.assertEqual(rlscheck.split_top("((a = 1) OR (b = 'x OR y'))", 'OR'), ['a = 1', "b = 'x OR y'"])
+        self.assertEqual(rlscheck.split_top('(EXISTS ( SELECT 1 WHERE (a OR b)))', 'OR'),
+                         ['EXISTS ( SELECT 1 WHERE (a OR b))'])
+
+    def test_norm_equivalent_spellings(self):
+        for raw in ['(owner_id = ( SELECT auth.uid() AS uid))', '(owner_id IN ( SELECT auth.uid() AS uid))',
+                    "(( SELECT (auth.jwt() ->> 'sub'::text)) = (owner_id)::text)",
+                    '((auth.uid())::text = (owner_id)::text)']:
+            with self.subTest(raw):
+                self.assertRegex(rlscheck.norm(raw), r'owner_id = auth\.uid\(\)|auth\.uid\(\) = owner_id')
+
+
+if __name__ == '__main__':
+    unittest.main()

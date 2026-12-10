@@ -1,0 +1,61 @@
+# Intended client access for rls-lab: machine-readable twin of access-matrix.md, read by cli/rlscheck.py.
+#
+# Per command (select / insert / update / delete), who may do it through the API (anon key or user JWT):
+#   none          nobody; server-side only (service role). A missing command means none.
+#   anyone        anon and signed-in users, no row restriction
+#   authenticated any signed-in user, no row restriction
+#   owner         rows whose <owner_column> equals auth.uid()
+#   team          rows whose <team_column> is a team the caller belongs to, via <membership_table>
+#   team:<role>   as team, and the caller's membership role must be <role>
+#   admin         caller flagged as admin in app_metadata (never user_metadata)
+#   custom        not checked semantically; generic red flags still apply
+#
+# Membership table columns default to team_id / user_id / role; override with
+# membership_team_column / membership_user_column / membership_role_column.
+
+[tables.notes]
+owner_column = "owner_id"
+select = "owner"
+insert = "owner"
+update = "owner"
+delete = "owner"
+
+[tables.teams]
+team_column = "id"
+membership_table = "team_members"
+select = "team"
+
+[tables.team_members]
+owner_column = "user_id"
+team_column = "team_id"
+membership_table = "team_members"
+select = "owner"
+insert = "team:owner"
+
+[tables.projects]
+team_column = "team_id"
+membership_table = "team_members"
+select = "team"
+
+[tables.posts]
+owner_column = "author_id"
+select = "anyone"
+insert = "owner"
+update = "owner"
+delete = "owner"
+
+[tables.admin_settings]
+select = "admin"
+insert = "admin"
+update = "admin"
+delete = "admin"
+
+[tables.waitlist]
+insert = "anyone"
+
+# --- variant tables
+[tables.profiles]
+owner_column = "id"
+select = "anyone"
+insert = "owner"
+update = "owner"

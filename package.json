@@ -1,0 +1,13 @@
+{
+  "name": "rls-lab",
+  "private": true,
+  "type": "module",
+  "description": "Deliberately vulnerable Supabase RLS schema with tests that prove each bug. Fake data only.",
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\" && python -m unittest discover -s cli/tests",
+    "fixtures": "node scripts/fixtures.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3"
+  }
+}

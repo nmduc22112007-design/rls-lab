@@ -1,0 +1,50 @@
+object,kind,detail,roles,using_expr,check_expr,permissive
+"(default f)","(grant anon)","EXECUTE",,,,
+"(default f)","(grant authenticated)","EXECUTE",,,,
+"(default r)","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"(default r)","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"activity","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"activity","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"activity","(rls)","false",,,,
+"activity_2026","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"activity_2026","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"activity_2026","(rls)","true",,,,
+"activity_2026","activity: owner","SELECT","{authenticated}","(owner_id = ( SELECT auth.uid() AS uid))",,"PERMISSIVE"
+"admin_settings","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(rls)","true",,,,
+"admin_settings","admin_settings: admins only","ALL","{authenticated}","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","PERMISSIVE"
+"notes","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"notes","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"notes","(rls)","true",,,,
+"notes","notes: owner only","ALL","{authenticated}","(owner_id = ( SELECT auth.uid() AS uid))","(owner_id = ( SELECT auth.uid() AS uid))","PERMISSIVE"
+"posts","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"posts","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"posts","(rls)","true",,,,
+"posts","posts: author delete","DELETE","{authenticated}","(author_id = ( SELECT auth.uid() AS uid))",,"PERMISSIVE"
+"posts","posts: author insert","INSERT","{authenticated}",,"(author_id = auth.uid())","PERMISSIVE"
+"posts","posts: author update","UPDATE","{authenticated}","(author_id = auth.uid())","(author_id = auth.uid())","PERMISSIVE"
+"posts","posts: public read","SELECT","{anon,authenticated}","true",,"PERMISSIVE"
+"projects","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"projects","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"projects","(rls)","true",,,,
+"projects","projects: team members read","SELECT","{authenticated}","(EXISTS ( SELECT 1
+   FROM team_members m
+  WHERE ((m.team_id = projects.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)))))",,"PERMISSIVE"
+"team_members","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"team_members","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"team_members","(rls)","true",,,,
+"team_members","team_members: owners add members","INSERT","{authenticated}",,"((role = 'member'::text) AND (EXISTS ( SELECT 1
+   FROM team_members m
+  WHERE ((m.team_id = team_members.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)) AND (m.role = 'owner'::text)))))","PERMISSIVE"
+"team_members","team_members: read own memberships","SELECT","{authenticated}","(user_id = auth.uid())",,"PERMISSIVE"
+"teams","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"teams","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"teams","(rls)","true",,,,
+"teams","teams: members read","SELECT","{authenticated}","(EXISTS ( SELECT 1
+   FROM team_members m
+  WHERE ((m.team_id = teams.id) AND (m.user_id = auth.uid()))))",,"PERMISSIVE"
+"waitlist","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"waitlist","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"waitlist","(rls)","true",,,,
+"waitlist","waitlist: anyone can sign up","INSERT","{anon,authenticated}",,"true","PERMISSIVE"
