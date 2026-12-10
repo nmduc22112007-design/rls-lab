@@ -1,0 +1,222 @@
+# Six Supabase RLS bugs, one checker, and two rounds of attacking my own tool
+
+*A before/after audit of a deliberately vulnerable Supabase schema: the exploits, the fixes, a static checker for the same mistakes, and what changed when I ran it all on a real project.*
+
+Code, tests and the full audit report: [github.com/nmduc22112007-design/rls-lab](https://github.com/nmduc22112007-design/rls-lab). `npm install && npm test` runs the whole lab offline, with no Docker and no account. Everything here uses fake data in a lab built to be broken.
+
+## Why RLS
+
+A Supabase app ships its project URL and its public (anon) key inside the frontend bundle. That is by design: the key is not a secret. It gives every visitor the Postgres role `anon`, and a signed-in user's token gives them `authenticated`. Every database query from `supabase-js` goes through PostgREST, which runs it as one of those roles. What actually protects the data is Postgres Row Level Security. Every table the API can reach must have RLS turned on, and every policy must say exactly who may touch which rows.
+
+So the question for any Supabase app is not "is the key secret?" It is "does every policy match what the app means to allow?" That question is easy to get wrong, and the mistakes are quiet. They do not crash anything, they do not log errors, and the app works perfectly in a demo with one user.
+
+## The lab
+
+I wrote a small schema with four common access patterns and planted one realistic bug in each, plus two more:
+
+| Pattern | Table | Meant to allow |
+|---|---|---|
+| owner only | `notes` | only the author reads or changes a note |
+| team membership | `teams`, `team_members`, `projects` | members see their own team's data; only an owner invites |
+| public read, owner write | `posts` | everyone reads; only the author edits or deletes |
+| admin only | `admin_settings` | only staff flagged by the backend |
+| sign-up form | `waitlist` | anyone may add an email; nobody reads the list back |
+
+Four fake users play the parts: alice and bob in team Alpha, carol who owns team Beta, and mallory, who belongs to no team and is the attacker.
+
+The tests run on [PGlite](https://github.com/electric-sql/pglite), Postgres compiled to WebAssembly, so `npm test` needs no Docker and no account. A small shim recreates the Supabase pieces the policies use: the `anon` and `authenticated` roles, `auth.uid()`, `auth.role()` and `auth.jwt()`, and the default grants. Each test call sets the JWT claims and switches role the way PostgREST does. "Control" tests check that RLS really applies, for example that anon reads zero notes.
+
+## The six bugs
+
+### BUG-1: "signed in" is not "owner"
+
+```sql
+create policy "notes: signed-in users" on public.notes
+  for all to authenticated
+  using (auth.role() = 'authenticated')
+  with check (auth.role() = 'authenticated');
+```
+
+The policy proves the caller is logged in. It never mentions `owner_id`, so every signed-in user reads and edits every note.
+
+```sql
+using (owner_id = (select auth.uid()))
+with check (owner_id = (select auth.uid()))
+```
+
+`using` decides which existing rows a user can read, update or delete; `with check` decides which rows they may write. The fix puts the ownership check in both. For a `for all` policy, Postgres would reuse `using` as the check if `with check` were missing, but writing it out keeps the write rule visible. `for update` falls back the same way; a separate `for insert` policy has no `using` and needs its own `with check`. Wrapping `auth.uid()` in `(select ...)` lets Postgres evaluate it once per query instead of once per row; Supabase documents this pattern for performance.
+
+### BUG-2: membership in *a* team instead of *this* team
+
+```sql
+using (exists (
+  select 1 from public.team_members m
+  where m.user_id = auth.uid()
+))
+```
+
+The sub-select asks "is the caller a member of anything?" It is missing `m.team_id = projects.team_id`. Being in any team unlocks every team's projects, which is a cross-tenant leak.
+
+### BUG-3: inviting yourself
+
+```sql
+create policy "team_members: join" on public.team_members
+  for insert to authenticated
+  with check (user_id = auth.uid());
+```
+
+This only checks that the new row is about the caller. mallory inserts `(team_id = Alpha, user_id = mallory, role = 'owner')` and is now an owner of Alpha. Chained with BUG-2, an outsider reads every team's projects.
+
+The fix requires the caller to already be an owner of that same team, and the new row to have `role = 'member'`. Promoting someone to owner stays a backend job: an owner can invite anyone, and the lab has no client-side way to remove a member, so a wrong owner grant could only be undone with the service role.
+
+### BUG-4: delete anything
+
+```sql
+create policy "posts: delete" on public.posts
+  for delete to authenticated
+  using (auth.uid() is not null);
+```
+
+Reading posts is public on purpose, so nothing leaks. But one self-registered account can delete every post in the table: every user's content, gone. I first rated this Medium because no data is exposed. I now rate it High because of the size of the damage and how cheap the attack is.
+
+### BUG-5: trusting `user_metadata`
+
+```sql
+using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'admin')
+```
+
+Supabase has two metadata fields on a user. `user_metadata` is for profile data, and **the user can write it** from the browser:
+
+```js
+await supabase.auth.updateUser({ data: { role: 'admin' } })
+```
+
+After the next token refresh, the JWT says `role: admin` and the policy lets mallory in. The fix reads `app_metadata` instead, which users cannot change from the client; only the service role or privileged SQL can. This is the only bug I rate Critical: any account becomes admin with one API call and a token refresh.
+
+### BUG-6: RLS never enabled
+
+`waitlist` was created without `enable row level security`. With the grants that applied to new tables in this lab, the public key alone reads every email on the list. The fix turns RLS on and adds a single insert policy, so the sign-up form keeps working and nobody can read the list back.
+
+## Fixing it, and proving the fix
+
+The fix is one transaction, [`audit/fix.sql`](../audit/fix.sql), with an exact [`rollback.sql`](../audit/rollback.sql). The tests check the fix in both directions:
+
+- every exploit is blocked;
+- every access the matrix allows still works: alice edits her note, bob reads Alpha's projects, an owner invites a member, anon reads posts and joins the waitlist;
+- rollback restores the original policies and grants exactly.
+
+Two AI agents then attacked the fixed schema independently, with the rule that every finding had to come with code that ran. One worked on the policy predicates (ownership, membership, metadata tricks); the other on Postgres mechanics (grants, sequences, functions, error messages). Neither found a working exploit against the fixed policies. They did find several low-impact leaks and design choices (existence probes through constraint errors, for example), which the report documents without applying, and two hardening items, which I applied:
+
+- the API roles held `TRUNCATE`, `TRIGGER` and `REFERENCES`, and RLS never filters `TRUNCATE`;
+- they held direct access to sequences, which leaks row counts and lets `setval` break inserts.
+
+Neither is reachable through the REST API today, so I rated them Low and revoked them anyway. One caveat on my own fix: it revokes *all* sequence privileges, which is fine here because the lab only uses identity columns. A project with `serial` columns must keep `USAGE`, or API inserts break; that is exactly the bad hint the red team later caught in the checker. `MAINTAIN` (Postgres 17+) is also outside RLS; I left it, because the revoke fails on older Postgres, so `rlscheck` still lists it as Low after the fix.
+
+## A checker for the same mistakes
+
+Auditing by hand means exporting the policies, writing down the intended access, and comparing the two line by line. I automated the comparison. [`rlscheck`](../cli/rlscheck.py) is a single Python file. It never connects to a database. It reads two inputs:
+
+1. a CSV from [`audit/export-policies.sql`](../audit/export-policies.sql), a read-only query the project owner runs in the SQL Editor. It holds policy text, RLS state, grants, view definitions and user function source, and no table rows;
+2. an access matrix in TOML, for example:
+
+```toml
+[tables.notes]
+owner_column = "owner_id"
+select = "owner"
+insert = "owner"
+update = "owner"
+delete = "owner"
+
+[tables.posts]
+owner_column = "author_id"
+select = "anyone"
+insert = "owner"
+update = "owner"
+delete = "owner"
+```
+
+```
+python cli/rlscheck.py export.csv matrix.toml --fail-on high
+```
+
+It prints a Markdown report and exits `1` when it finds something at or above the `--fail-on` level (High by default), so it can gate CI. On the lab, at High and above, it reports exactly the six bugs (1 Critical, 5 High), plus three Low hardening items. After `fix.sql` it reports nothing at Medium or above.
+
+## Attacking my own tool
+
+A checker that is only tested on the bugs I planted proves very little. So I gave the checker to AI agents and asked them to break it, in two rounds of two agents each. One agent looked for **misses**: exploitable policies the checker passes. The other looked for **noise**: safe policies it flags, and fix hints that break things when applied. Every case had to be executed: either a working exploit or a proof that the policy blocks the attack.
+
+**Round 1** returned 16 cases against the first version. Some misses:
+
+- a view without `security_invoker`, which reads its tables with the owner's rights and bypasses RLS;
+- a `SECURITY DEFINER` function in `public`, which anyone can call as `/rest/v1/rpc/<name>`;
+- `owner_id = auth.uid() OR is_admin()`, where `is_admin()` reads `user_metadata`;
+- a policy with no `TO` clause, which therefore also applies to anon;
+- a delete-anything policy rated only Medium, which the default `--fail-on high` gate let through. That is the same reasoning as BUG-4 above: losing every user's content is High.
+
+And some noise:
+
+- the `auth.uid() IN (select ...)` form from the Supabase docs, flagged as wrong;
+- every helper function treated as suspicious.
+
+**Round 2** attacked the rewritten version and returned 16 more cases. Some misses:
+
+- `OR` inside the membership sub-select;
+- `CASE WHEN ... THEN true`;
+- `user_metadata` read two helper functions deep;
+- a sign-up trigger that copies `user_metadata.role` into `app_metadata`;
+- an RPC returning `jsonb` with no caller check.
+
+This round also found fix hints that broke things when applied:
+
+- revoking `EXECUTE` on a helper function that policies call breaks every one of those policies;
+- revoking all sequence privileges breaks `serial` inserts;
+- the suggested membership sub-select hit infinite recursion in its own table's policy.
+
+Every case except one (Storage policies, which are out of scope) became a regression test. Most are SQL variants applied on top of the fixed lab, sometimes with their own matrix: 30 from the two rounds. The rest test hint text, messages and bad input. The suite requires each vulnerable variant to produce exactly the expected findings at Medium and above, no more and no fewer, and each safe variant to produce nothing at Medium or above. A 31st variant came from the real-project check below.
+
+What the agents could not fix is the method itself. `rlscheck` reads policy text with heuristics. It does not run the logic inside helper functions; it scans them for known-dangerous patterns and otherwise prints a `review` line for a person to read. It cannot see column-level grants, so a column locked that way can still be reported. Storage policies, Edge Functions and client code are out of scope.
+
+## Running it on a real Supabase project
+
+Everything so far ran against a shim I wrote. So I created an empty project on the free plan (`select version()` said PostgreSQL 17.12), ran the lab migration in the SQL Editor, exported, applied `fix.sql`, and exported again.
+
+**The exports matched PGlite row for row**, before and after the fix: same policy text, same grants. Two caveats: I had to turn on one project option to get the lab's grants (point 2 below), and the export now skips the platform's own default privileges (point 3). `rlscheck` gave the same result on both. Those two real exports are now part of the test suite.
+
+Then I fired the six exploits through the project's real REST API, with only the public key. To get back to the vulnerable state I ran `rollback.sql`, which also confirmed the rollback works on real Supabase. The test users were anonymous sign-ins: they get the `authenticated` role and a real `auth.uid()`, and nobody needs a password. I enabled anonymous sign-ins for the test and turned them off afterwards.
+
+| | Vulnerable | After `fix.sql` |
+|---|---|---|
+| BUG-1 mallory reads and edits alice's note | exploited | blocked |
+| BUG-2 carol reads team Alpha's roadmap | exploited | blocked |
+| BUG-3 mallory adds herself to Alpha as owner | exploited (`201`) | blocked (`403`, `42501`) |
+| BUG-4 mallory deletes alice's post | exploited | blocked |
+| BUG-5 mallory sets `user_metadata.role = admin`, refreshes, reads settings | exploited | blocked |
+| BUG-6 anon reads the waitlist | exploited | blocked |
+| controls: alice reads her note, anon reads posts, anon joins the waitlist | work | work |
+
+The real project also showed three things my shim got wrong or did not model.
+
+**1. RLS fails silently.** After the fix, mallory's read, update and delete all returned `200` with zero rows (I asked PostgREST to return the affected rows; without that, update and delete return `204` either way). Only the insert that broke `with check` returned an error. A wrong policy that blocks too much looks exactly like an empty table, and one that allows too much looks exactly like a working feature. Neither shows up in logs. Test policies by counting rows as each user, not by watching for errors.
+
+**2. New projects may no longer grant API access to new tables by default.** The project creation form I used had a "Grant API access to new tables automatically" option, and it was off. A second option, "Enable RLS on new tables automatically", was off too. My lab assumed the older behaviour, so I turned it on to reproduce BUG-6. On a project with it off, a table without RLS is not reachable through the API until someone grants access. That is a real improvement, but it is one `grant` away from the old problem. `rlscheck` used to call every table without RLS High. It now reads the actual grants: High when `anon` or `authenticated` hold them, Low when they do not.
+
+**3. Default privileges have two owners.** Default privileges decide which grants a new object gets automatically, and Postgres keeps them per creating role. The export showed every default privilege twice. One set belongs to `postgres`, the role the SQL Editor and migrations run as. The other belongs to `supabase_admin`, which only applies to objects the platform creates. `alter default privileges` in my fix changed only the first set, and that is the one that matters for user tables. The export now ignores the platform's set: a user cannot change it, and it does not apply to the tables they create.
+
+The SQL Editor also now warns when a statement creates a table without RLS, and offers to enable it. That catches BUG-6 at creation time, unless the user clicks past it. Nothing warned about the other five.
+
+## What I would check first in any Supabase app
+
+1. Every table in `public` has RLS on, and you know why each grant to `anon` or `authenticated` exists.
+2. No policy reads `user_metadata` (or `raw_user_meta_data`) to decide anything. Roles live in `app_metadata` or in a table users cannot write.
+3. Every owner policy compares the row's own owner column to `auth.uid()`, in both `using` and `with check`.
+4. Every membership check is tied to the row's own team, and invites check the caller's own role.
+5. Every `OR` branch in a policy is safe on its own.
+6. Views use `security_invoker = true`, and `SECURITY DEFINER` functions are either out of the exposed schema or check the caller.
+7. Policies are tested by counting rows as each kind of user, because a blocked read, update or delete is not an error.
+
+## Limits
+
+- The lab is small and the bugs were planted by me. Real schemas are messier.
+- `rlscheck` is a static check of policy text. It catches common patterns; it does not prove an app is secure.
+- I verified on Postgres 17 only. Older projects on Postgres 15 may print policies differently.
+- The red team was made of AI agents with executed proofs. That is useful, but it is not a manual penetration test.
