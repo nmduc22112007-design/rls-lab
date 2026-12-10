@@ -1,0 +1,7 @@
+node_modules/
+__pycache__/
+*.pyc
+.env
+.env.*
+# tokens written by test/rest/exploit-rest.mjs setup: never commit
+*state*.json

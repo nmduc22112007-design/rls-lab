@@ -1,0 +1,353 @@
+[
+{
+"object": "(default S)",
+"kind": "(grant anon)",
+"detail": "SELECT,UPDATE,USAGE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "(default S)",
+"kind": "(grant authenticated)",
+"detail": "SELECT,UPDATE,USAGE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "(default f)",
+"kind": "(grant anon)",
+"detail": "EXECUTE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "(default f)",
+"kind": "(grant authenticated)",
+"detail": "EXECUTE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "(default r)",
+"kind": "(grant anon)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "(default r)",
+"kind": "(grant authenticated)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "admin_settings",
+"kind": "(grant anon)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "admin_settings",
+"kind": "(grant authenticated)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "admin_settings",
+"kind": "(rls)",
+"detail": "true",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "admin_settings",
+"kind": "admin_settings: admins only",
+"detail": "ALL",
+"roles": "{authenticated}",
+"using_expr": "(((auth.jwt() -> 'user_metadata'::text) ->> 'role'::text) = 'admin'::text)",
+"check_expr": "(((auth.jwt() -> 'user_metadata'::text) ->> 'role'::text) = 'admin'::text)",
+"permissive": "PERMISSIVE"
+},
+{
+"object": "notes",
+"kind": "(grant anon)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "notes",
+"kind": "(grant authenticated)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "notes",
+"kind": "(rls)",
+"detail": "true",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "notes",
+"kind": "notes: signed-in users",
+"detail": "ALL",
+"roles": "{authenticated}",
+"using_expr": "(auth.role() = 'authenticated'::text)",
+"check_expr": "(auth.role() = 'authenticated'::text)",
+"permissive": "PERMISSIVE"
+},
+{
+"object": "posts",
+"kind": "(grant anon)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "posts",
+"kind": "(grant authenticated)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "posts",
+"kind": "(rls)",
+"detail": "true",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "posts",
+"kind": "posts: author insert",
+"detail": "INSERT",
+"roles": "{authenticated}",
+"using_expr": null,
+"check_expr": "(author_id = auth.uid())",
+"permissive": "PERMISSIVE"
+},
+{
+"object": "posts",
+"kind": "posts: author update",
+"detail": "UPDATE",
+"roles": "{authenticated}",
+"using_expr": "(author_id = auth.uid())",
+"check_expr": "(author_id = auth.uid())",
+"permissive": "PERMISSIVE"
+},
+{
+"object": "posts",
+"kind": "posts: delete",
+"detail": "DELETE",
+"roles": "{authenticated}",
+"using_expr": "(auth.uid() IS NOT NULL)",
+"check_expr": null,
+"permissive": "PERMISSIVE"
+},
+{
+"object": "posts",
+"kind": "posts: public read",
+"detail": "SELECT",
+"roles": "{anon,authenticated}",
+"using_expr": "true",
+"check_expr": null,
+"permissive": "PERMISSIVE"
+},
+{
+"object": "projects",
+"kind": "(grant anon)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "projects",
+"kind": "(grant authenticated)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "projects",
+"kind": "(rls)",
+"detail": "true",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "projects",
+"kind": "projects: team members read",
+"detail": "SELECT",
+"roles": "{authenticated}",
+"using_expr": "(EXISTS ( SELECT 1\n   FROM team_members m\n  WHERE (m.user_id = auth.uid())))",
+"check_expr": null,
+"permissive": "PERMISSIVE"
+},
+{
+"object": "team_members",
+"kind": "(grant anon)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "team_members",
+"kind": "(grant authenticated)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "team_members",
+"kind": "(rls)",
+"detail": "true",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "team_members",
+"kind": "team_members: join",
+"detail": "INSERT",
+"roles": "{authenticated}",
+"using_expr": null,
+"check_expr": "(user_id = auth.uid())",
+"permissive": "PERMISSIVE"
+},
+{
+"object": "team_members",
+"kind": "team_members: read own memberships",
+"detail": "SELECT",
+"roles": "{authenticated}",
+"using_expr": "(user_id = auth.uid())",
+"check_expr": null,
+"permissive": "PERMISSIVE"
+},
+{
+"object": "teams",
+"kind": "(grant anon)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "teams",
+"kind": "(grant authenticated)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "teams",
+"kind": "(rls)",
+"detail": "true",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "teams",
+"kind": "teams: members read",
+"detail": "SELECT",
+"roles": "{authenticated}",
+"using_expr": "(EXISTS ( SELECT 1\n   FROM team_members m\n  WHERE ((m.team_id = teams.id) AND (m.user_id = auth.uid()))))",
+"check_expr": null,
+"permissive": "PERMISSIVE"
+},
+{
+"object": "waitlist",
+"kind": "(grant anon)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "waitlist",
+"kind": "(grant authenticated)",
+"detail": "DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "waitlist",
+"kind": "(rls)",
+"detail": "false",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "waitlist_id_seq",
+"kind": "(grant anon)",
+"detail": "SELECT,UPDATE,USAGE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+},
+{
+"object": "waitlist_id_seq",
+"kind": "(grant authenticated)",
+"detail": "SELECT,UPDATE,USAGE",
+"roles": null,
+"using_expr": null,
+"check_expr": null,
+"permissive": null
+}
+]
