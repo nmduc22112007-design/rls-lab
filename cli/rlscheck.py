@@ -452,12 +452,14 @@ def grant_findings(grants):
             continue
         if obj.startswith('(default '):
             kind = obj[len('(default '):-1]  # r = tables, S = sequences, f = functions
-            bad = {'r': privs & RLS_BLIND_PRIVS, 'S': privs, 'f': privs}.get(kind, set())
+            # sequences: USAGE is what serial/bigserial inserts need (nextval), so only SELECT/UPDATE count
+            bad = {'r': privs & RLS_BLIND_PRIVS, 'S': privs - {'USAGE'}, 'f': privs}.get(kind, set())
             if bad:
                 what = {'r': 'tables', 'S': 'sequences', 'f': 'functions'}[kind]
                 defaults.append(f"future {what} -> {grantee}: {','.join(sorted(bad))}")
         elif 'USAGE' in privs:  # only sequences carry USAGE in this export
-            seqs.setdefault((','.join(sorted(privs)), grantee), set()).add(obj)
+            if bad := privs - {'USAGE'}:  # the hint keeps USAGE, so it must not keep the finding alive
+                seqs.setdefault((','.join(sorted(bad)), grantee), set()).add(obj)
         elif bad := privs & RLS_BLIND_PRIVS:
             blind.setdefault((','.join(sorted(bad)), grantee), set()).add(obj)
     out = []
@@ -469,7 +471,7 @@ def grant_findings(grants):
                            'from anon, authenticated; (MAINTAIN exists only on Postgres 17+)'))
     if seqs:
         out.append(Finding('low', '(schema)', '-', [],
-                           'API roles can use sequences directly (row-count leak, setval breaks inserts): ' + _grouped(seqs),
+                           'API roles can read or set sequences directly (row-count leak, setval breaks inserts): ' + _grouped(seqs),
                            'revoke select, update on all sequences in schema public from anon, authenticated; '
                            '(keep USAGE: serial/bigserial defaults need it for nextval on insert)'))
     if defaults:

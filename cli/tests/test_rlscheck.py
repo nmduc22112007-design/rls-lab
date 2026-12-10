@@ -92,6 +92,17 @@ class FixedLab(unittest.TestCase):
         self.assertEqual(exit_code(HERE / 'fixtures' / 'lab-fixed.csv', LAB_MATRIX, '--fail-on', 'low'), 1)
 
 
+class SequenceUsage(unittest.TestCase):
+    """Following the sequence hint (revoke select, update; keep USAGE) must clear the finding."""
+    def test_usage_alone_is_not_reported(self):
+        grants = [('seq_a', 'anon', {'USAGE'}), ('(default S)', 'authenticated', {'USAGE'})]
+        self.assertEqual(rlscheck.grant_findings(grants), [])
+
+    def test_select_update_still_reported(self):
+        out = rlscheck.grant_findings([('seq_a', 'anon', {'SELECT', 'UPDATE', 'USAGE'})])
+        self.assertIn('SELECT,UPDATE on seq_a', out[0].problem)
+
+
 class RealSupabase(unittest.TestCase):
     """Exports taken on 2026-12-10 from a real Supabase project (Postgres 17.12, "grant API access to new tables"
     on) after the lab migration, then after fix.sql. They must read exactly like the PGlite fixtures."""
