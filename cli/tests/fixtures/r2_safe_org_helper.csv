@@ -1,4 +1,6 @@
 object,kind,detail,roles,using_expr,check_expr,permissive
+"(default S)","(grant anon)","USAGE",,,,
+"(default S)","(grant authenticated)","USAGE",,,,
 "(default f)","(grant anon)","EXECUTE",,,,
 "(default f)","(grant authenticated)","EXECUTE",,,,
 "(default r)","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
@@ -58,7 +60,11 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "todos","Users add own todos","INSERT","{authenticated}",,"(( SELECT auth.uid() AS uid) = user_id)","PERMISSIVE"
 "todos","Users see own live todos","SELECT","{authenticated}","((deleted_at IS NULL) AND (user_id = ( SELECT auth.uid() AS uid)))",,"PERMISSIVE"
 "todos","Users soft-delete own todos","UPDATE","{authenticated}","(( SELECT auth.uid() AS uid) = user_id)","(( SELECT auth.uid() AS uid) = user_id)","PERMISSIVE"
+"todos_id_seq","(grant anon)","USAGE",,,,
+"todos_id_seq","(grant authenticated)","USAGE",,,,
 "waitlist","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "waitlist","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "waitlist","(rls)","true",,,,
 "waitlist","waitlist: anyone can sign up","INSERT","{anon,authenticated}",,"true","PERMISSIVE"
+"waitlist_id_seq","(grant anon)","USAGE",,,,
+"waitlist_id_seq","(grant authenticated)","USAGE",,,,

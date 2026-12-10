@@ -1,4 +1,6 @@
 object,kind,detail,roles,using_expr,check_expr,permissive
+"(default S)","(grant anon)","USAGE",,,,
+"(default S)","(grant authenticated)","USAGE",,,,
 "(default f)","(grant anon)","EXECUTE",,,,
 "(default f)","(grant authenticated)","EXECUTE",,,,
 "(default r)","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
@@ -45,3 +47,5 @@ END","(owner_id = ( SELECT auth.uid() AS uid))","PERMISSIVE"
 "waitlist","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "waitlist","(rls)","true",,,,
 "waitlist","waitlist: anyone can sign up","INSERT","{anon,authenticated}",,"true","PERMISSIVE"
+"waitlist_id_seq","(grant anon)","USAGE",,,,
+"waitlist_id_seq","(grant authenticated)","USAGE",,,,

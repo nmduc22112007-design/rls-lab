@@ -61,8 +61,9 @@ create policy "waitlist: anyone can sign up" on public.waitlist
 -- TRIGGER, REFERENCES or direct sequence access (identity columns fill themselves without it).
 -- Not reachable through PostgREST today, so this is defense in depth, not a live exploit.
 revoke truncate, trigger, references on all tables in schema public from anon, authenticated;
-revoke all on all sequences in schema public from anon, authenticated;
+-- keep USAGE: serial/bigserial defaults call nextval(), which needs it
+revoke select, update on all sequences in schema public from anon, authenticated;
 alter default privileges in schema public revoke truncate, trigger, references on tables from anon, authenticated;
-alter default privileges in schema public revoke all on sequences from anon, authenticated;
+alter default privileges in schema public revoke select, update on sequences from anon, authenticated;
 
 commit;
