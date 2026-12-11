@@ -458,3 +458,67 @@ class CallerChosenTableRedTeam(unittest.TestCase):
         self.assertEqual(f.severity, 'critical')
         self.assertIn('allow-list', f.hint)
         self.assertNotIn('%s only with p::regclass', f.hint)
+
+
+class LastTwoGaps(unittest.TestCase):
+    """PoC in PGlite: mallory inserted 'admin_settings' into the writable registry and export_report() returned its
+    secret rows; carol created a temporary team_members and is_member() let her read team Alpha's project."""
+
+    def test_writable_registry_allow_list_is_high(self):
+        found = [f for f in analyze('r8_registry_writable') if 'API roles can write' in f.problem]
+        self.assertEqual({(f.severity, f.table) for f in found}, {('high', 'export_report()')})
+        self.assertIn('report_defs: suggest', found[0].problem)
+
+    def test_read_only_registry_stays_quiet(self):
+        self.assertFalse([f for f in analyze('r7_safe_lookup') if 'API roles can write' in f.problem])
+
+    def test_search_path_without_pg_temp_is_low(self):
+        low = [f for f in analyze('r8_search_path_pgtemp') if 'pg_temp' in f.problem]
+        self.assertEqual({(f.severity, f.table) for f in low}, {('low', 'is_member()')})
+        self.assertIn('team_members', low[0].problem)
+
+    def test_pg_temp_last_or_qualified_names_stay_quiet(self):
+        self.assertFalse([f for f in analyze('r8_safe_search_path_pgtemp') if 'pg_temp' in f.problem])
+        self.assertFalse([f for f in analyze('r5_safe_search_path') if 'pg_temp' in f.problem])
+
+
+class LastTwoGapsRedTeam(unittest.TestCase):
+    """Round 6: false alarms and a bad hint, each checked in PGlite."""
+
+    def rows(self, v, words):
+        return {(f.severity, f.table) for f in analyze(v) if any(w in f.problem for w in words)}
+
+    def test_writable_value_outside_a_table_slot_is_quiet(self):
+        self.assertFalse(self.rows('r9_safe_limit_from_prefs', ['API roles can write']))
+
+    def test_admin_only_registry_is_low(self):
+        self.assertEqual(self.rows('r9_registry_admin_only', ['API roles can write']), {('low', 'export_report()')})
+
+    def test_owner_scoped_registry_is_still_high(self):
+        self.assertEqual(self.rows('r9_registry_owner_scoped', ['API roles can write']), {('high', 'export_mine()')})
+
+    def test_row_locks_cursors_and_cte_columns_are_not_tables(self):
+        self.assertFalse(self.rows('r9_pgtemp_lookalikes', ['pg_temp']))
+
+    def test_hint_keeps_extensions_in_the_path(self):
+        f = [f for f in analyze('r9_hint_extensions') if 'pg_temp' in f.problem]
+        self.assertEqual(len(f), 1)
+        self.assertIn('search_path = public, extensions, pg_temp', f[0].hint)
+
+    MISSES = {'r10_registry_select_into': ('high', 'run_report()', 'API roles can write'),
+              'r10_registry_definer_writer': ('high', 'export_report()', 'API roles can write'),
+              'r10_registry_view': ('high', 'export_report()', 'API roles can write'),
+              'r10_registry_loop': ('high', 'search_everything()', 'API roles can write'),
+              'r10_pgtemp_comma_join': ('low', 'is_member()', 'pg_temp'),
+              'r10_pgtemp_helper': ('low', None, 'pg_temp'),
+              'r10_pgtemp_merge_using': ('low', None, 'pg_temp')}
+
+    def test_round_six_misses_are_caught(self):
+        for v, (sev, table, word) in self.MISSES.items():
+            with self.subTest(v):
+                got = {(f.severity, f.table) for f in analyze(v) if word in f.problem}
+                self.assertTrue(got, v)
+                self.assertEqual({s for s, _ in got}, {sev})
+                if table:
+                    self.assertIn(table, {t for _, t in got})
+
