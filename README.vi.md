@@ -110,14 +110,19 @@ Những gì CLI kiểm:
 - policy không có `TO` (áp cho cả anon), policy cho phép lệnh mà bảng quyền ghi `none`;
 - member tự sửa được dòng membership của mình (đổi role, đổi team); bảng quyết định admin mà user ghi được;
 - view không bật `security_invoker`, materialized view, view invoker gọi hàm `SECURITY DEFINER`, RPC `SECURITY DEFINER` không kiểm người gọi;
-- grant mà RLS không lọc (TRUNCATE, TRIGGER, REFERENCES, MAINTAIN), grant trên sequence, default privileges.
+- grant mà RLS không lọc (TRUNCATE, TRIGGER, REFERENCES, MAINTAIN), grant trên sequence, default privileges;
+- SQL injection trong plpgsql: `EXECUTE` chuỗi ghép bằng `||` hoặc `format('%s')` từ tham số, lần theo biến, nhánh if/else và hàm helper private mà RPC gọi tới (High nếu hàm hoặc helper là `SECURITY DEFINER`); `%I`, `%L`, `quote_*`, `USING`, `::regclass` và tham số kiểu số/uuid được coi là an toàn;
+- view và RPC đọc `auth.users` hay các bảng auth khác (`identities`, `sessions`, `refresh_tokens`...) hoặc `vault.decrypted_secrets` bằng quyền owner; kiểm "đã đăng nhập chưa" không được tính là bộ lọc;
+- secret viết cứng trong mã hàm, định nghĩa view và policy (JWT service_role, key Supabase/Stripe/OpenAI/AWS/GitHub..., literal gán vào biến `*_key`/`*_secret`, shared secret so với request header). Chỉ in tiền tố và độ dài; anon key và publishable key không bị báo;
+- hàm `SECURITY DEFINER` không cố định `search_path` (Low).
 
-Kiểm chứng: hai vòng red-team, mỗi vòng 2 agent, mỗi case đều đã chạy thật trên PGlite (exploit hoặc chứng minh policy an toàn). Mọi case thành một biến thể trong `cli/tests/variants/` (SQL áp lên lab đã sửa, kèm matrix riêng nếu cần). `cli/tests/test_rlscheck.py` kiểm từng biến thể lỗi ra đúng phát hiện từ mức medium trở lên, không thừa không thiếu, và từng biến thể an toàn không có gì từ mức medium trở lên. Fixture CSV sinh lại bằng `npm run fixtures`. `test/fixtures.test.mjs` báo lỗi nếu chúng lệch với SQL. `cli/tests/real/` chứa export lấy từ một project Supabase thật (kèm `json2csv.py` để chuyển kết quả `json_agg` của SQL Editor sang CSV).
+Kiểm chứng: ba vòng red-team, mỗi vòng 2 agent, mỗi case đều đã chạy thật trên PGlite (exploit hoặc chứng minh policy an toàn). Mọi case thành một biến thể trong `cli/tests/variants/` (SQL áp lên lab đã sửa, kèm matrix riêng nếu cần). `cli/tests/test_rlscheck.py` kiểm từng biến thể lỗi ra đúng phát hiện từ mức medium trở lên, không thừa không thiếu, và từng biến thể an toàn không có gì từ mức medium trở lên. Fixture CSV sinh lại bằng `npm run fixtures`. `test/fixtures.test.mjs` báo lỗi nếu chúng lệch với SQL. `cli/tests/real/` chứa export lấy từ một project Supabase thật (kèm `json2csv.py` để chuyển kết quả `json_agg` của SQL Editor sang CSV).
 
 Giới hạn:
 
 - CLI đọc text policy bằng heuristic, không thực thi logic bên trong hàm. Hàm helper chỉ được quét các mẫu nguy hiểm (`user_metadata`, ghi `app_metadata`, đọc bảng mà user ghi được); phần còn lại ra dòng `review`.
 - Không có kiểu cột và column grant trong export, nên CLI không biết một cột đã bị khóa bằng column grant hay trigger. Trường hợp đó có thể bị báo nhầm.
+- Rule SQL injection và secret là so mẫu trên mã nguồn, không phân tích luồng dữ liệu: giá trị đi vào `EXECUTE` qua một bảng, qua tên hàm động hay helper lạ có thể bị lọt; key định dạng lạ chỉ bắt được khi tên biến có chữ key/secret/token. Export cũ (trước định dạng `definer;<SET options>`) bỏ qua kiểm `search_path`.
 - Ngoài phạm vi: schema khác `public` (kể cả policy của Storage), Edge Functions, code client.
 - Đã đối chiếu trên một project Supabase thật (Postgres 17.12): export trùng từng hàng với PGlite (chỉ khác cách quote CSV), kết quả CLI giống hệt. Cả 6 exploit khai thác được qua REST API thật và bị chặn sau `fix.sql` (`test/rest/exploit-rest.mjs`, xem [audit/report.md](audit/report.md)). Project cũ chạy Postgres 15 thì chưa kiểm: deparse ở đó có thể khác.
 - Không dò live. `rlscheck` không gọi API của project bằng anon key: kiểu dò đó gửi request vào app đang chạy của người khác, nên cố ý bỏ ra.
