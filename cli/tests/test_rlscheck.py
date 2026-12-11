@@ -522,3 +522,17 @@ class LastTwoGapsRedTeam(unittest.TestCase):
                 if table:
                     self.assertIn(table, {t for _, t in got})
 
+
+class InvokerPolicyHelpers(unittest.TestCase):
+    """PoC (red-team round 6, PGlite): an invoker policy helper read carol's temporary team_members."""
+
+    def test_invoker_policy_helper_is_low(self):
+        for v in ('r11_pgtemp_invoker_policy_helper', 'r11_pgtemp_invoker_no_set'):
+            with self.subTest(v):
+                got = [f for f in analyze(v) if 'pg_temp' in f.problem]
+                self.assertEqual({(f.severity, f.table) for f in got}, {('low', 'is_member()')})
+                self.assertIn('policy', got[0].problem)
+
+    def test_qualified_or_unused_invoker_functions_stay_quiet(self):
+        self.assertFalse([f for f in analyze('r11_safe_invoker_helpers') if 'pg_temp' in f.problem])
+
