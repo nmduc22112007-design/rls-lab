@@ -964,8 +964,9 @@ def unqualified_relations(body):
     return out
 
 
-def source_hygiene(ex):
-    """Secrets and search_path: checks that apply to all exported source, callable through the API or not."""
+def source_hygiene(ex, policy_helpers=frozenset()):
+    """Secrets and search_path: checks that apply to all exported source, callable through the API or not.
+    policy_helpers: functions policies reach; an invoker one decides RLS with the caller's own pg_temp."""
     out = []
     for f in sorted(all_functions(ex), key=lambda f: f.sig):
         for severity, what in secrets_in(strip_comments(f.body)):
@@ -988,6 +989,18 @@ def source_hygiene(ex):
                                     'schema-qualified)') if set(path) - {'public', 'pg_temp'} else
                                    (f"alter function {f.sig} set search_path = ''; and write public.{loose[0]}, or: "
                                     f"alter function {f.sig} set search_path = public, pg_temp;")))
+        if not f.definer and f.name in policy_helpers and (loose := sorted(set(unqualified_relations(f.body)))):
+            sp = re.search(r'search_path=(.*?)(?=\s+\w+=|$)', f.config or '')
+            path = [x.strip().strip('"') for x in sp.group(1).split(',')] if sp else None
+            if path is None or path != [''] and path[-1] != 'pg_temp':
+                out.append(Finding('low', f'{f.name}()', '-', [],
+                                   f"{f.sig} is reached from a policy and names {', '.join(loose[:3])} without a schema"
+                                   + (f' under search_path={sp.group(1)} without pg_temp last' if sp else '')
+                                   + ': Postgres searches pg_temp first, so in a direct SQL session a user can create '
+                                   'a temporary table with that name and change what the policy lets them see (not '
+                                   'possible through the REST API)',
+                                   f'Write public.{loose[0]} (schema-qualify every table), or: alter function {f.sig} '
+                                   'set search_path = public, pg_temp;'))
         if f.definer and f.config is not None and 'search_path=' not in f.config:
             out.append(Finding('low', f'{f.name}()', '-', [],
                                f'SECURITY DEFINER {f.sig} has no fixed search_path: unqualified names resolve '
@@ -1305,7 +1318,7 @@ def analyze(ex, tables):
             if spec[cmd] != ['none'] and not granted:
                 out.append(Finding('info', t, '-', [cmd], f"matrix allows {cmd} ({' or '.join(spec[cmd])}) "
                                    'but no policy grants it, so clients cannot do it'))
-    out += (object_findings(ex, tables, policy_calls) + source_hygiene(ex) + membership_findings(ex, tables, api)
+    out += (object_findings(ex, tables, policy_calls) + source_hygiene(ex, reachable(ex, policy_calls)) + membership_findings(ex, tables, api)
             + authority_findings(ex, api, admin_calls) + grant_findings(ex.grants))
     return sorted(out, key=lambda f: (SEVERITIES.index(f.severity), f.table, f.policy))
 
