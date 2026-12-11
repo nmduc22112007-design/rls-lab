@@ -501,6 +501,8 @@ class LastTwoGapsRedTeam(unittest.TestCase):
 
     def test_admin_only_registry_is_low(self):
         self.assertEqual(self.rows('r9_registry_admin_only', ['API roles can write']), {('low', 'export_report()')})
+        # the definer row names the registry, so a reader knows which list of tables to check
+        self.assertEqual(self.rows('r9_registry_admin_only', ['every table named in report_defs']), {('low', 'export_report()')})
 
     def test_owner_scoped_registry_is_still_high(self):
         self.assertEqual(self.rows('r9_registry_owner_scoped', ['API roles can write']), {('high', 'export_mine()')})

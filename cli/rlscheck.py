@@ -1649,7 +1649,9 @@ def object_findings(ex, tables, policy_calls):
         elif picked or bad:
             continue  # the table it reads is the one the caller names: reported above
         elif re.search(r'\bexecute\b|query_to_xml|table_to_xml', code, re.I):
-            severity, why = 'low', f'{no_check}; it reads tables only through dynamic SQL, which rlscheck does not list'
+            severity, why = 'low', f'{no_check}; it reads tables only through dynamic SQL, which rlscheck does not list' + (
+                f"; it reads, without RLS, every table named in {', '.join(sorted(registries))}: "
+                'check that no table there holds data the callers may not read' if registries else '')
         else:
             severity, why = 'low', f'{no_check} but reads no table'
         out.append(Finding(severity, f'{f.name}()', '-', [],
