@@ -1,4 +1,4 @@
-# Six Supabase RLS bugs, one checker, and two rounds of attacking my own tool
+# Six Supabase RLS bugs, one checker, and three rounds of attacking my own tool
 
 *A before/after audit of a deliberately vulnerable Supabase schema: the exploits, the fixes, a static checker for the same mistakes, and what changed when I ran it all on a real project.*
 
@@ -141,9 +141,36 @@ python cli/rlscheck.py export.csv matrix.toml --fail-on high
 
 It prints a Markdown report and exits `1` when it finds something at or above the `--fail-on` level (High by default), so it can gate CI. On the lab, at High and above, it reports exactly the six bugs (1 Critical, 5 High), plus three Low hardening items. After `fix.sql` it reports nothing at Medium or above.
 
+### Beyond policies: the code around them
+
+Policies are not the only way data leaves a Supabase database. Postgres functions in `public` are API endpoints too (`/rest/v1/rpc/<name>`), views can read tables the caller cannot, and function source is visible to every database role. So `rlscheck` also reads the function source and view definitions in the export, with four more rules.
+
+**SQL injection in plpgsql.** This RPC looks safe, because it filters by `auth.uid()`:
+
+```sql
+create function public.search_notes(p_term text) returns setof public.notes
+language plpgsql stable security definer set search_path = '' as $$
+begin
+  return query execute 'select * from public.notes where owner_id = auth.uid()
+    and body ilike ''%' || p_term || '%''';
+end $$;
+```
+
+The search term is pasted into the query text. A term like `%' or true or body like '` closes the string and adds `or true`, so the filter no longer applies. The function is `SECURITY DEFINER`: it runs with its owner's rights, not the caller's, so RLS does not stop it either. In a test variant on top of the lab, mallory read two notes that were not hers this way. `rlscheck` follows what reaches `EXECUTE`: text joined with `||`, `format()` with `%s`, variables assigned in branches, and private helpers that an RPC calls. It rates the case High when the function or the helper runs with owner rights, and Medium when it runs as the caller, because then RLS still limits what the injected SQL can read. High is the floor, not the ceiling: SQL injected as the owner, usually `postgres`, can also read `auth.users` and Vault, so treat it as Critical.
+
+It treats these as safe: `format('%I')` and `format('%L')`, `quote_ident()` and `quote_literal()`, `EXECUTE ... USING`, a `::regclass` cast, and parameters typed as numbers or `uuid`. Safe from injection is not safe from misuse, though. A quoted table name still lets the caller choose the table, so a `SECURITY DEFINER` function that takes one needs an allow-list. The checker does not look for one.
+
+**`auth.users` exposed through the API.** A view over `auth.users` without `security_invoker` hands every account's email to whoever can select from it; in a test variant, anon read all four test accounts. A `SECURITY DEFINER` function that looks up `auth.users` by email turns the API into an account-enumeration service. The rule covers the other auth tables (`identities`, `sessions`, `refresh_tokens`, ...) and `vault.decrypted_secrets` too. A view that returns only the caller's own row (`where id = auth.uid()`) is rated Low.
+
+**Hard-coded secrets.** A service-role JWT or a payment key written into a function, a view or a policy sits in the system catalogs (`pg_proc`, `pg_views`, `pg_policies`), in every dump and in the migration files in git. The rule knows the common formats (Supabase, Stripe, OpenAI, AWS, GitHub, Slack, private keys), decodes JWTs to tell the public anon key from a service-role key, and flags long literals assigned to names like `*_key` or `*_secret`. The report prints only the first four characters and the length, never the value.
+
+**`SECURITY DEFINER` without a fixed `search_path`.** Unqualified names inside such a function resolve through the caller's search path. Through the REST API the caller cannot change that path. In a direct SQL session they can, and any role can create temporary tables that shadow the function's tables. So the rule rates it Low, and the fix is still `set search_path = ''`.
+
+The injection and `auth.users` cases were first shown to work as exploits in PGlite, in throwaway scripts, before those rules were written. The regression tests then check what the checker reports, not the exploit itself.
+
 ## Attacking my own tool
 
-A checker that is only tested on the bugs I planted proves very little. So I gave the checker to AI agents and asked them to break it, in two rounds of two agents each. One agent looked for **misses**: exploitable policies the checker passes. The other looked for **noise**: safe policies it flags, and fix hints that break things when applied. Every case had to be executed: either a working exploit or a proof that the policy blocks the attack.
+A checker that is only tested on the bugs I planted proves very little. So I gave the checker to AI agents and asked them to break it, in three rounds of two agents each. One agent looked for **misses**: exploitable code the checker passes. The other looked for **noise**: safe code it flags, and fix hints that break things when applied. Every case had to be executed: either a working exploit or a proof that the code blocks the attack.
 
 **Round 1** returned 16 cases against the first version. Some misses:
 
@@ -172,9 +199,26 @@ This round also found fix hints that broke things when applied:
 - revoking all sequence privileges breaks `serial` inserts;
 - the suggested membership sub-select hit infinite recursion in its own table's policy.
 
-Every case except one (Storage policies, which are out of scope) became a regression test. Most are SQL variants applied on top of the fixed lab, sometimes with their own matrix: 30 from the two rounds. The rest test hint text, messages and bad input. The suite requires each vulnerable variant to produce exactly the expected findings at Medium and above, no more and no fewer, and each safe variant to produce nothing at Medium or above. A 31st variant came from the real-project check below.
+**Round 3** attacked the four function rules. The miss-hunting agent returned 9 cases, and I fixed 8:
 
-What the agents could not fix is the method itself. `rlscheck` reads policy text with heuristics. It does not run the logic inside helper functions; it scans them for known-dangerous patterns and otherwise prints a `review` line for a person to read. It cannot see column-level grants, so a column locked that way can still be reported. Storage policies, Edge Functions and client code are out of scope.
+- an apostrophe in a `--` comment (`the caller's notes`) made the checker misread where string literals start and end, so the injectable `EXECUTE` below it was missed;
+- an `if`/`else` that assigns the query variable twice, where only the last, safe assignment was checked;
+- a thin SQL wrapper in `public` that calls a private helper containing the `EXECUTE`, reported as two Low findings, one per function, instead of one injection;
+- a `SECURITY DEFINER` trigger that pastes `NEW` column values into SQL, rated Low although any user who can insert a row controls them;
+- a function returning every `auth.users` row whose only check is `if auth.uid() is null then raise`. That proves the caller is signed in, not that they own anything; it was rated Low and is now Critical;
+- `auth.identities`, which the auth rule did not know yet;
+- key formats it did not know (Stripe webhook secrets, OpenAI and Resend keys);
+- a policy that compares a request header with a hard-coded shared secret.
+
+The ninth, `search_path = public` without `pg_temp`, needs a direct SQL session to exploit, so I left it as a known gap.
+
+The noise-hunting agent returned 8 cases, all fixed. The checker flagged safe code: query text built step by step with every value quoted, integer parameters in `LIMIT`, a constant query in a declared variable, a `::regclass` cast, `coalesce(quote_literal(x), 'NULL')`, the word "execute" in a comment, and the caller-only view over `auth.users`. It also took URLs, UUIDs and Vault secret names for secrets. I added two more safe sets of my own, for every spelling of `SET search_path` and for `EXECUTE ... USING` and revoked functions.
+
+Fixing the `coalesce` case exposed a miss with the same cause: the checker accepted `quote_literal(a) || p` as safe because it only looked at how the expression started.
+
+Every case became a regression test except two: Storage policies (out of scope) and the `pg_temp` gap. Most are SQL variants applied on top of the fixed lab, sometimes with their own matrix: 30 from the first two rounds, 7 I wrote alongside the four function rules, and 18 from round 3. The rest test hint text, messages and bad input. The suite requires each vulnerable variant to produce exactly the expected findings at Medium and above, no more and no fewer, and each safe variant to produce nothing at Medium or above. One more came from the real-project check below, for 56 in all.
+
+What the agents could not fix is the method itself. `rlscheck` reads policy text with heuristics. It does not run the logic inside helper functions; it scans them for known-dangerous patterns and otherwise prints a `review` line for a person to read. The injection and secret rules are pattern matches on source text, not a data-flow analysis: a value that reaches `EXECUTE` through a table or a dynamically named function can be missed, and a key in an unknown format is found only when its variable name says key, secret, token or password, or when it follows `Bearer`. It cannot see column-level grants, so a column locked that way can still be reported. Storage policies, Edge Functions and client code are out of scope.
 
 ## Running it on a real Supabase project
 
@@ -213,10 +257,12 @@ The SQL Editor also now warns when a statement creates a table without RLS, and 
 5. Every `OR` branch in a policy is safe on its own.
 6. Views use `security_invoker = true`, and `SECURITY DEFINER` functions are either out of the exposed schema or check the caller.
 7. Policies are tested by counting rows as each kind of user, because a blocked read, update or delete is not an error.
+8. No function pastes caller input into `EXECUTE`; values go through `format('%L')` or `USING`, names through `format('%I')`.
+9. Nothing the API can reach returns other users' rows from `auth.users` or reads `vault.decrypted_secrets`, and no function, view or policy holds a key. Rotate any key that was ever written into SQL, then keep it in Vault (read only by code the API cannot call) or in Edge Function secrets.
 
 ## Limits
 
 - The lab is small and the bugs were planted by me. Real schemas are messier.
-- `rlscheck` is a static check of policy text. It catches common patterns; it does not prove an app is secure.
+- `rlscheck` is a static check of policy text and function source. It catches common patterns; it does not prove an app is secure.
 - I verified on Postgres 17 only. Older projects on Postgres 15 may print policies differently.
 - The red team was made of AI agents with executed proofs. That is useful, but it is not a manual penetration test.
