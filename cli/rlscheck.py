@@ -950,6 +950,8 @@ def unqualified_relations(body):
         name, before = m.group(2).strip('"'), masked[:m.start()]
         if m.group(1) and re.match(r'\s*\(', masked[m.end():]):
             continue  # a function call, not a table (INSERT INTO t (cols) is a table)
+        if (m.group(1) or '').lower() == 'using' and re.search(r'\bexecute\b[^;]*$', before, re.I):
+            continue  # EXECUTE ... USING passes values, not a table
         if name.lower() in REL_KEYWORDS | ctes or _not_relation(masked[:m.start(2)]) \
                 or (m.group(1) or '').lower() == 'update' and re.search(r'\bfor\s+(?:no\s+key\s+)?$', before, re.I):
             continue
@@ -961,7 +963,35 @@ def unqualified_relations(body):
                           masked[m.end():], maxsplit=1, flags=re.I)[0]
         out += [n.strip('"') for n in re.findall(r',\s*("[^"]+"|[A-Za-z_]\w*)(?![\w"])(?!\s*[.(])', clause)
                 if n.lower() not in REL_KEYWORDS | ctes]
-    return out
+    return out + _dynamic_relations(body)
+
+
+def _dynamic_relations(body):
+    """Unqualified tables in the literal text of EXECUTE statements (variables holding the text included).
+    shortcut: names spliced in with %I or || stay unseen, upgrade to resolving constant format() args if needed."""
+    if not re.search(r'\bexecute\b|query_to_xml|table_to_xml', body, re.I):
+        return []
+    masked, d, _ = _parse(body, '')
+
+    def text(expr, stack=frozenset()):
+        out = ''
+        for part in _top_split(expr.strip(), '||'):
+            p, v = part.strip(), part.strip('() ').lower()
+            if m := re.fullmatch(r"'#(\d+)'(?:\s*::\s*\w+)?", p):
+                out += d.lits[int(m.group(1))].replace("''", "'")
+            elif re.match(r'format\s*\(', p, re.I) and (args := _call_args(p)) and re.fullmatch(r"'#\d+'", args[0]):
+                out += PLACEHOLDER.sub(' \x01 ', d.lits[int(args[0][2:-1])])
+            elif re.fullmatch(r'\w+', v) and v in d.assigned and v not in stack and len(d.assigned[v]) == 1:
+                out += text(d.assigned[v][0], stack | {v})
+            else:
+                out += ' \x01 '  # a value only known at run time
+        return out
+
+    found = []
+    for stmt in _statements(masked):
+        if sql := text(stmt):
+            found += [n for n in unqualified_relations(sql) if n != '\x01']
+    return found
 
 
 def source_hygiene(ex, policy_helpers=frozenset()):

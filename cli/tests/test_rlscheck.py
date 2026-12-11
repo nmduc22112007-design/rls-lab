@@ -536,3 +536,17 @@ class InvokerPolicyHelpers(unittest.TestCase):
     def test_qualified_or_unused_invoker_functions_stay_quiet(self):
         self.assertFalse([f for f in analyze('r11_safe_invoker_helpers') if 'pg_temp' in f.problem])
 
+
+class ExecuteStrings(unittest.TestCase):
+    """PoC (PGlite): a temporary team_members changed what is_member() saw through EXECUTE text."""
+
+    def test_unqualified_table_in_execute_text_is_low(self):
+        for v in ('r12_pgtemp_execute_string', 'r12_pgtemp_execute_variable'):
+            with self.subTest(v):
+                got = [f for f in analyze(v) if 'pg_temp' in f.problem]
+                self.assertEqual({(f.severity, f.table) for f in got}, {('low', 'is_member()')})
+                self.assertIn('team_members', got[0].problem)
+
+    def test_qualified_execute_text_stays_quiet(self):
+        self.assertFalse([f for f in analyze('r12_safe_execute_strings') if 'pg_temp' in f.problem])
+
