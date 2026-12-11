@@ -569,6 +569,9 @@ class _Dyn(NamedTuple):
     lits: list
     assigned: dict  # variable -> [expressions assigned to it]
     safe: set       # parameters / variables of non-text types
+    registries: set = set()  # tables a fixed list or a table name is read from (must not be writable by users)
+    guard_regs: dict = {}    # guarded name -> registry tables its allow-list is read from
+    sources: dict = {}       # loop / SELECT INTO variable -> the queries its value comes from
 
 
 def _unsafe(expr, d, stack=frozenset()):
@@ -624,8 +627,17 @@ def _is_constant(expr, d, subquery=False):
     if re.match(r'case\b', e, re.I) and re.search(r'\bend$', e, re.I):
         results = re.findall(r'\b(?:then|else)\s+(.+?)(?=\s+(?:when|else|end)\b)', e, re.I | re.S)
         return bool(results) and all(re.fullmatch(r"'#\d+'|null", r.strip(), re.I) for r in results)
-    return subquery and bool(re.match(r'select\b', e, re.I)) and not CATALOG.search(e) \
-        and bool(re.search(r'\bfrom\s+(?:\w+\.)?\w+\b(?!\s*\()', e, re.I))  # a table, not a set-returning function
+    return subquery and bool(_sub_tables(e))
+
+
+def _sub_tables(expr):
+    """Tables (not functions, not catalogs) a scalar subquery reads."""
+    e = expr.strip()
+    while e.startswith('(') and _call_args('x' + e) is not None:
+        e = e[1:-1].strip()
+    if not re.match(r'select\b', e, re.I) or CATALOG.search(e):
+        return set()
+    return {strip_public(t) for t in re.findall(r'\bfrom\s+((?:\w+\.)?\w+)\b(?!\s*\()', e, re.I)}
 
 
 def _guarded(name, masked, d):
@@ -642,7 +654,11 @@ def _guarded(name, masked, d):
             return True
         if re.fullmatch(r'\w+', lst) and lst.lower() in d.assigned:
             return all(LITERAL_LIST.match(e) for e in d.assigned[lst.lower()])
-        return bool(re.match(r'select\b', lst, re.I)) and not CATALOG.search(lst)
+        if re.match(r'select\b', lst, re.I) and not CATALOG.search(lst):
+            d.guard_regs.setdefault(name, set()).update(
+                strip_public(t) for t in re.findall(r'\bfrom\s+((?:\w+\.)?\w+)', lst, re.I))
+            return True
+        return False
     lhs = rf"\b{n}\b(?:\s*::\s*\w+)?\s*"
     for m in re.finditer(lhs + r"(not\s+)?in\s*(\((?:[^()]|\([^()]*\))*\))", masked, re.I):
         if fixed(m.group(2)[1:-1]) and bool(m.group(1)) == bool(re.search(r'\b(?:raise|return)\b', branch(m.end()), re.I)):
@@ -660,6 +676,8 @@ def _guarded(name, masked, d):
             return True
     for m in re.finditer(rf"\b(not\s+)?exists\s*\(\s*(select\b(?:[^()]|\([^()]*\))*?=\s*{n}\b(?:[^()]|\([^()]*\))*)\)", masked, re.I):
         if not CATALOG.search(m.group(2)) and bool(m.group(1)) == bool(re.search(r'\b(?:raise|return)\b', branch(m.end()), re.I)):
+            d.guard_regs.setdefault(name, set()).update(
+                strip_public(t) for t in re.findall(r'\bfrom\s+((?:\w+\.)?\w+)', m.group(2), re.I))
             return True
     m = re.search(rf"\bcase\s+{n}\s+when\b(.*?)\bend\s+case\b", masked, re.I | re.S)
     return bool(m and re.search(r'\belse\b.*\braise\b', m.group(1), re.I | re.S))
@@ -697,18 +715,23 @@ def _parse(body, args):
     sources = {}  # variable -> expressions its value comes from (loops, SELECT INTO)
     for m in CONTROL.finditer(masked):
         var, src = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4)) if m.group(3) else (m.group(6), m.group(5))
+        if m.group(6):  # SELECT cols INTO v FROM ...: FROM and WHERE follow the INTO
+            query = f"select {src} {masked[m.end():].split(';', 1)[0]}"
+            if _sub_tables(query):
+                assigned.setdefault(var.lower(), []).append(query)
+                continue
         sources.setdefault(var.lower(), []).append(src)
-    d = _Dyn(lits, assigned, safe)
+    d = _Dyn(lits, assigned, safe, set(), {}, sources)
     grown = True
     while grown:  # taint: variables whose value is built from a caller-controlled name
         grown = False
         for var, exprs in list(assigned.items()) + list(sources.items()):
-            if var not in names and any(not _is_constant(e, d, subquery=True) and any(re.search(rf'\b{re.escape(x)}\b', e, re.I)
-                                                                       for x in names) for e in exprs):
+            if var not in names and any(any(re.search(rf'\b{re.escape(x)}\b', e, re.I) for x in names)
+                                        and not _is_constant(e, d, subquery=True) for e in exprs):
                 names.add(var)
                 grown = True
     guards = {x for x in names if _guarded(x, masked, d)}
-    return masked, _Dyn(lits, assigned, safe | guards), names - guards
+    return masked, _Dyn(lits, assigned, safe | guards, d.registries, d.guard_regs, sources), names - guards
 
 
 DYNAMIC_CALL = re.compile(r'\b(?:query_to_xml(?:_and_xmlschema)?|query_to_xmlschema|table_to_xml(?:_and_xmlschema)?|'
@@ -743,16 +766,35 @@ def dynamic_sql(body, args=''):
 REG_CAST = re.compile(r'::\s*regclass\b|\bas\s+regclass\b|\bto_regclass\s*\(', re.I)
 RELATION_AT = re.compile(r'\b(?:from|join|into|update|table|truncate|search_path\s+(?:to|=))\s+'
                          r'(?:(?:"?\w+"?|\x00)\s*\.\s*)?$', re.I)
-NOT_RELATION = re.compile(r'\b(?:extract\s*\(\s*\w+|distinct|substring\s*\([^()]*|trim\s*\([^()]*|overlay\s*\([^()]*'
-                          r'|position\s*\([^()]*)\s+from\s+$', re.I)
 PLACEHOLDER = re.compile(r'%(?:(\d+)\$)?-?\d*([sIL%])')
 
 
+def _not_relation(prefix):
+    """FROM inside extract()/substring()/trim()/overlay()/position(), IS DISTINCT FROM, FETCH/MOVE ... FROM."""
+    if re.search(r'\bdistinct\s+from\s*$|\b(?:fetch|move)\b[^;]*\bfrom\s*$', prefix, re.I):
+        return True
+    depth = 0
+    for i in range(len(prefix) - 1, -1, -1):
+        depth += (prefix[i] == ')') - (prefix[i] == '(')
+        if depth < 0:  # the innermost open parenthesis around the FROM
+            return bool(re.search(r'\b(?:extract|substring|trim|overlay|position)\s*$', prefix[:i], re.I))
+    return False
+
+
 def _relation_at(prefix):
-    return RELATION_AT.search(prefix) and not NOT_RELATION.search(prefix)
+    return RELATION_AT.search(prefix) and not _not_relation(prefix)
 
 
 def caller_tables(body, args=''):
+    return _caller_analysis(body, args)[0]
+
+
+def allow_list_tables(body, args=''):
+    """Tables a table name or its allow-list is read from, in dynamic SQL that takes a caller-chosen name."""
+    return _caller_analysis(body, args)[1]
+
+
+def _caller_analysis(body, args=''):
     """Caller-controlled names that pick the relation dynamic SQL reads or writes, or the search_path, when no fixed
     list guards them. Quoting (%I, quote_ident, ::regclass) stops injection, not that choice."""
     masked, d, names = _parse(body, args)
@@ -766,13 +808,23 @@ def caller_tables(body, args=''):
 
     def slot(e, prefix, stack):  # a value spliced into the SQL text at the end of prefix
         bare = e.strip('() ').lower()
-        if _is_constant(e, d, subquery=True) or (bare in d.assigned and all(
-                _is_constant(x, d, subquery=True) for x in d.assigned[bare]) and bare not in names):
-            return prefix + '\x00'  # a fixed value: a literal, a CASE of literals, a registry lookup
+        at_table = REG_CAST.search(e) or _relation_at(prefix)
+        if at_table:  # a name checked against, or read from, a table: that table must not be writable
+            for x, tables in d.guard_regs.items():
+                if re.search(rf'\b{re.escape(x)}\b', e, re.I):
+                    d.registries.update(tables)
+        fixed = [e] if _is_constant(e, d, subquery=True) else d.assigned[bare] if bare in d.assigned and bare not in \
+            names and all(_is_constant(x, d, subquery=True) for x in d.assigned[bare]) else None
+        if fixed is not None:  # a literal, a CASE of literals, a registry lookup
+            if at_table:
+                d.registries.update(t for x in fixed for t in _sub_tables(x))
+            return prefix + '\x00'
+        if at_table and (rec := re.fullmatch(r'(\w+)(?:\.\w+)?', bare)) and rec.group(1) in d.sources:
+            d.registries.update(t for x in d.sources[rec.group(1)] for t in _sub_tables(x))  # FOR r IN SELECT .. FROM t
         if re.fullmatch(r'\w+', bare) and bare in d.assigned and bare not in stack:
             for x in d.assigned[bare]:
                 walk(x, prefix, stack | {bare})
-        elif REG_CAST.search(e) or _relation_at(prefix):
+        elif at_table:
             hits.update(refs(e))
         return prefix + '\x00'
 
@@ -804,7 +856,7 @@ def caller_tables(body, args=''):
     for m in re.finditer(r"\bset_config\s*\(\s*'#(\d+)'\s*,\s*((?:[^(),]|\([^()]*\))+)", masked, re.I):
         if d.lits[int(m.group(1))].lower() == 'search_path':
             hits.update(refs(m.group(2)))
-    return sorted(hits)
+    return sorted(hits), sorted(d.registries)
 
 
 def _spliced(bad):
@@ -884,6 +936,34 @@ SECRET_FIX = ('Rotate it (it is already in your history), then read it at run ti
               '(vault.decrypted_secrets) or keep the call in an Edge Function.')
 
 
+REL_KEYWORDS = {'select', 'lateral', 'only', 'set', 'values', 'unnest', 'rows', 'current', 'each', 'of', 'nowait',
+                'skip', 'default'}
+
+
+def unqualified_relations(body):
+    """Table names after FROM/JOIN/UPDATE/INSERT INTO written without a schema (CTE names excluded)."""
+    masked = TOKENS.sub(lambda m: ' ' if m.group(0)[:2] in ('--', '/*') else "''", body)
+    ctes = {c.lower() for c in re.findall(r'\b(\w+)\s*(?:\([^()]*\))?\s+as\s*(?:not\s+)?(?:materialized\s+)?\(',
+                                          masked, re.I)}
+    out = []
+    for m in re.finditer(r'\b(?:(from|join|update|using)|(?:insert|merge)\s+into)\s+("[^"]+"|[A-Za-z_]\w*)(?![\w"])(?!\s*\.)', masked, re.I):
+        name, before = m.group(2).strip('"'), masked[:m.start()]
+        if m.group(1) and re.match(r'\s*\(', masked[m.end():]):
+            continue  # a function call, not a table (INSERT INTO t (cols) is a table)
+        if name.lower() in REL_KEYWORDS | ctes or _not_relation(masked[:m.start(2)]) \
+                or (m.group(1) or '').lower() == 'update' and re.search(r'\bfor\s+(?:no\s+key\s+)?$', before, re.I):
+            continue
+        out.append(name)
+    for m in re.finditer(r'\bfrom\s+', masked, re.I):  # FROM a, b: later items of a comma list
+        if _not_relation(masked[:m.end()]):
+            continue
+        clause = re.split(r'\b(?:where|group|order|limit|having|window|union|returning|on|join|into|for|loop)\b|[;)]',
+                          masked[m.end():], maxsplit=1, flags=re.I)[0]
+        out += [n.strip('"') for n in re.findall(r',\s*("[^"]+"|[A-Za-z_]\w*)(?![\w"])(?!\s*[.(])', clause)
+                if n.lower() not in REL_KEYWORDS | ctes]
+    return out
+
+
 def source_hygiene(ex):
     """Secrets and search_path: checks that apply to all exported source, callable through the API or not."""
     out = []
@@ -892,6 +972,22 @@ def source_hygiene(ex):
             out.append(Finding(severity, f'{f.name}()', '-', [],
                                f'{f.sig} has a {what} in its source. Function source is readable by every '
                                'database role and is kept in dumps and migration files', SECRET_FIX))
+        if f.definer and f.config and (sp := re.search(r'search_path=(.*?)(?=\s+\w+=|$)', f.config)):
+            path = [x.strip().strip('"') for x in sp.group(1).split(',')]
+            loose = sorted(set(unqualified_relations(f.body)) | {t for h in helpers_all(ex, f) if not h.config
+                                                                   or 'search_path=' not in h.config
+                                                                   for t in unqualified_relations(h.body)})
+            if path != [''] and path[-1] != 'pg_temp' and loose:
+                out.append(Finding('low', f'{f.name}()', '-', [],
+                                   f"SECURITY DEFINER {f.sig} sets search_path={sp.group(1)} without pg_temp last and names "
+                                   f"{', '.join(loose[:3])} without a schema: Postgres searches pg_temp first, so in a "
+                                   'direct SQL session any role can shadow them with a temporary table and change what '
+                                   "the function sees (not possible through the REST API)",
+                                   (f"alter function {f.sig} set search_path = {', '.join(x for x in path if x != 'pg_temp')}"
+                                    f", pg_temp; (or search_path = '' with every table, function and operator "
+                                    'schema-qualified)') if set(path) - {'public', 'pg_temp'} else
+                                   (f"alter function {f.sig} set search_path = ''; and write public.{loose[0]}, or: "
+                                    f"alter function {f.sig} set search_path = public, pg_temp;")))
         if f.definer and f.config is not None and 'search_path=' not in f.config:
             out.append(Finding('low', f'{f.name}()', '-', [],
                                f'SECURITY DEFINER {f.sig} has no fixed search_path: unqualified names resolve '
@@ -922,6 +1018,35 @@ SIGNED_IN_GUARD = re.compile(r"auth\.uid\(\)\s+is\s+(?:not\s+)?null|auth\.jwt\(\
                              r"|auth\.role\(\)\s*(?:=|<>|!=)\s*'authenticated'", re.I)
 OWN_ROW = re.compile(r"\bid\s*=\s*\(*\s*(?:select\s+)?auth\.uid\(\)|auth\.uid\(\)\s*\)*\s*=\s*(?:\w+\.)?\"?id\b", re.I)
 SETS = re.compile(r'^(?:setof\b|table\b)|^jsonb?$|\[\]$|^record$', re.I)
+
+
+def api_writable(ex, t, seen=frozenset()):
+    """How anon/authenticated can insert into or update table t through the API, or None."""
+    if t in ex.views and t not in seen:  # a view over a writable table: the rows come from there
+        for base in sorted({strip_public(b) for b in re.findall(r"\b(?:from|join)\s+((?:\w+\.)?\w+)", ex.views[t][2], re.I)}):
+            if how := api_writable(ex, base, seen | {t}):
+                return f'through view {t} over {base}: {how}'
+    for f in all_functions(ex):
+        if f.definer and f.executors & API_ROLES and re.search(
+                rf'\b(?:insert\s+into|update)\s+(?:public\.)?"?{re.escape(t)}"?(?![\w.])', strip_comments(f.body), re.I):
+            return f'RPC {f.name}() writes it with its owner\'s rights'
+    roles = sorted(g for o, g, privs in ex.grants if o == t and g in ('anon', 'authenticated', 'public')
+                   and privs & {'INSERT', 'UPDATE'})
+    if not roles:
+        return None  # no table-level write grant: column grants (not exported) decide
+    if ex.rls.get(t) is False:
+        return f"RLS is off and {', '.join(roles)} hold INSERT/UPDATE"
+    pols = sorted((p for p in ex.policies if p.table == t and p.permissive and p.roles & API_ROLES
+                   and p.cmd in ('all', 'insert', 'update')), key=lambda p: p.name)
+    return f"policy {', '.join(chr(34) + p.name + chr(34) for p in pols)}" if pols else None
+
+
+def admin_only_writes(ex, t):
+    """Every API write policy on t requires an app_metadata role (set server-side): only app admins write it."""
+    pols = [p for p in ex.policies if p.table == t and p.permissive and p.roles & API_ROLES
+            and p.cmd in ('all', 'insert', 'update')]
+    return bool(pols) and all(any(x and APP_META.search(x) and not USER_META.search(x) for x in (p.using, p.check))
+                              and not any(x and USER_META.search(x) for x in (p.using, p.check)) for p in pols)
 
 
 def helpers_all(ex, f):
@@ -1009,6 +1134,22 @@ def object_findings(ex, tables, policy_calls):
                                   if owner else "the injected SQL runs with the caller's rights"),
                                table_fix if owner and table_fix else SQLI_FIX))
             continue
+        if exposed:
+            owners = ([f] if f.definer else []) + [h for h in helpers_all(ex, f) if f.definer or h.definer]
+            for t in sorted({t for h in owners for t in allow_list_tables(h.body, h.args)}):
+                if how := api_writable(ex, t):
+                    admins = admin_only_writes(ex, t)
+                    out.append(Finding('low' if admins else 'high', f'{f.name}()', '-', [],
+                                       f'{f.sig} is {where} and takes the table name or its allow-list from table {t}, '
+                                       f'which API roles can write ({how}): '
+                                       + ('only app admins (app_metadata) pass those policies, but an admin can add '
+                                          'any table, auth.users included' if admins else
+                                          'a caller adds any table, auth.users included, unless the column is an enum '
+                                          'or CHECK-limited (the export has no column types)')
+                                       + ", and the function reads it with its owner's rights",
+                                       f'Make public.{qi(t)} read-only for anon and authenticated (no insert/update '
+                                       f'policy, or revoke insert, update on public.{qi(t)} from anon, authenticated), '
+                                       'or use a literal list.'))
         if picked:
             p = picked[0]
             out.append(Finding('high', f'{f.name}()', '-', [],
