@@ -110,7 +110,7 @@ Two AI agents then attacked the fixed schema independently, with the rule that e
 - the API roles held `TRUNCATE`, `TRIGGER` and `REFERENCES`, and RLS never filters `TRUNCATE`;
 - they held direct access to sequences, which leaks row counts and lets `setval` break inserts.
 
-Neither is reachable through the REST API today, so I rated them Low and revoked them anyway. One caveat on my own fix: it revokes *all* sequence privileges, which is fine here because the lab only uses identity columns. A project with `serial` columns must keep `USAGE`, or API inserts break; that is exactly the bad hint the red team later caught in the checker. `MAINTAIN` (Postgres 17+) is also outside RLS; I left it, because the revoke fails on older Postgres, so `rlscheck` still lists it as Low after the fix.
+Neither is reachable through the REST API today, so I rated them Low and revoked them anyway. The sequence revoke keeps `USAGE`, because `serial` columns call `nextval()` on every insert. My first version revoked everything, which only worked because the lab uses identity columns; I changed it after the real-project check below, so that run used the older line. `MAINTAIN` (Postgres 17+) is also outside RLS; I left it, because the revoke fails on older Postgres, so `rlscheck` still lists it as Low after the fix.
 
 ## A checker for the same mistakes
 

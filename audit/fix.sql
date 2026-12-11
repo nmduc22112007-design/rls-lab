@@ -58,7 +58,7 @@ create policy "waitlist: anyone can sign up" on public.waitlist
   with check (true);
 
 -- Hardening (found by red-team): RLS does not cover TRUNCATE, and the API roles never need
--- TRIGGER, REFERENCES or direct sequence access (identity columns fill themselves without it).
+-- TRIGGER, REFERENCES or SELECT/UPDATE on sequences (USAGE stays: serial defaults need nextval).
 -- Not reachable through PostgREST today, so this is defense in depth, not a live exploit.
 revoke truncate, trigger, references on all tables in schema public from anon, authenticated;
 -- keep USAGE: serial/bigserial defaults call nextval(), which needs it
