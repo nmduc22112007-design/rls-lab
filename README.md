@@ -8,6 +8,8 @@ A **deliberately vulnerable** Supabase schema for practising Row Level Security 
 
 > ⚠️ Fake data only. Never deploy this next to real users or real data. For learning and portfolio use.
 
+**Use it only on projects you own**, or where the owner has agreed in writing. `rlscheck` reads an export the owner runs themselves and never connects to a database. The exploit script in `test/rest/` sends real requests: point it only at a throwaway project of your own, never at someone else's app and never at production.
+
 Tiếng Việt: [README.vi.md](README.vi.md).
 
 ## Run the tests (offline, no Docker, no account)
@@ -53,7 +55,7 @@ The bugs chain: with BUG-3 an outsider joins any team, and with BUG-2 they then 
 
 The lab was also checked against a real, empty Supabase project (Postgres 17.12), not only against PGlite. Details are in [audit/report.md](audit/report.md).
 
-- **Same export.** The policy and grant export of the real project matched the PGlite fixtures line for line, both before and after the fix. Those exports are kept in `cli/tests/real/` with their own regression test.
+- **Same export.** The policy and grant export of the real project matched the PGlite fixtures row for row (only CSV quoting differed), both before and after the fix. Those exports are kept in `cli/tests/real/` with their own regression test.
 - **Same exploits over REST.** All six exploits worked through the real REST API, and all six were blocked after `fix.sql` while normal access kept working. The script is `test/rest/exploit-rest.mjs`; it uses anonymous sign-ins as test users, so no passwords are involved.
 - **RLS fails silently.** A blocked read or delete returns `200` with 0 rows, not an error. Only an insert that breaks `with check` returns `403`. A broken policy never shows up in logs, so check row counts.
 
@@ -111,7 +113,7 @@ What it checks:
 - views without `security_invoker`, materialized views, invoker views calling `SECURITY DEFINER` functions, `SECURITY DEFINER` RPCs with no caller check;
 - privileges RLS never filters (TRUNCATE, TRIGGER, REFERENCES, MAINTAIN), sequence grants, default privileges.
 
-**How it was tested.** Two red-team rounds of two AI agents each attacked the CLI itself. Every case was executed on PGlite, either as a working exploit the CLI missed or as a safe policy it flagged wrongly. Each case became a variant in `cli/tests/variants/` (SQL applied on top of the fixed lab, with its own matrix when needed). The tests require each vulnerable variant to produce exactly the expected findings, and each safe variant to produce nothing at medium or above. Regenerate the CSV fixtures with `npm run fixtures`.
+**How it was tested.** Two red-team rounds of two AI agents each attacked the CLI itself. Every case was executed on PGlite, either as a working exploit the CLI missed or as a safe policy it flagged wrongly. Each case became a variant in `cli/tests/variants/` (SQL applied on top of the fixed lab, with its own matrix when needed). The tests require each vulnerable variant to produce exactly the expected findings at medium and above, and each safe variant to produce nothing at medium or above. Regenerate the CSV fixtures with `npm run fixtures`.
 
 **Limits.**
 
@@ -119,6 +121,7 @@ What it checks:
 - The export has no column types or column grants, so a column locked by a column grant or a trigger can still be reported.
 - Out of scope: schemas other than `public` (including Storage policies), Edge Functions, client code.
 - Verified on Postgres 17 only. Older projects on Postgres 15 may deparse policies differently.
+- No live probing. `rlscheck` does not call a project's API with the anon key; a probe like that sends requests to someone's running app, so it was left out on purpose.
 
 ## License
 

@@ -6,6 +6,8 @@ Schema Supabase **cố ý có lỗ hổng** để luyện audit Row Level Securi
 
 > ⚠️ Chỉ dùng dữ liệu giả. Không deploy cạnh người dùng hay dữ liệu thật. Chỉ dùng để học và làm portfolio.
 
+**Chỉ dùng trên project của chính bạn**, hoặc khi chủ project đã đồng ý bằng văn bản. `rlscheck` đọc file export do chủ project tự chạy và không bao giờ kết nối tới database. Script exploit trong `test/rest/` gửi request thật: chỉ chạy nó trên một project thử nghiệm của bạn, không bao giờ trên app của người khác hay môi trường production.
+
 ## Chạy test (offline, không cần Docker hay tài khoản)
 
 ```powershell
@@ -110,14 +112,15 @@ Những gì CLI kiểm:
 - view không bật `security_invoker`, materialized view, view invoker gọi hàm `SECURITY DEFINER`, RPC `SECURITY DEFINER` không kiểm người gọi;
 - grant mà RLS không lọc (TRUNCATE, TRIGGER, REFERENCES, MAINTAIN), grant trên sequence, default privileges.
 
-Kiểm chứng: hai vòng red-team, mỗi vòng 2 agent, mỗi case đều đã chạy thật trên PGlite (exploit hoặc chứng minh policy an toàn). Mọi case thành một biến thể trong `cli/tests/variants/` (SQL áp lên lab đã sửa, kèm matrix riêng nếu cần). `cli/tests/test_rlscheck.py` kiểm từng biến thể lỗi ra đúng phát hiện, không thừa không thiếu, và từng biến thể an toàn không có gì từ mức medium trở lên. Fixture CSV sinh lại bằng `npm run fixtures`. `test/fixtures.test.mjs` báo lỗi nếu chúng lệch với SQL. `cli/tests/real/` chứa export lấy từ một project Supabase thật (kèm `json2csv.py` để chuyển kết quả `json_agg` của SQL Editor sang CSV).
+Kiểm chứng: hai vòng red-team, mỗi vòng 2 agent, mỗi case đều đã chạy thật trên PGlite (exploit hoặc chứng minh policy an toàn). Mọi case thành một biến thể trong `cli/tests/variants/` (SQL áp lên lab đã sửa, kèm matrix riêng nếu cần). `cli/tests/test_rlscheck.py` kiểm từng biến thể lỗi ra đúng phát hiện từ mức medium trở lên, không thừa không thiếu, và từng biến thể an toàn không có gì từ mức medium trở lên. Fixture CSV sinh lại bằng `npm run fixtures`. `test/fixtures.test.mjs` báo lỗi nếu chúng lệch với SQL. `cli/tests/real/` chứa export lấy từ một project Supabase thật (kèm `json2csv.py` để chuyển kết quả `json_agg` của SQL Editor sang CSV).
 
 Giới hạn:
 
 - CLI đọc text policy bằng heuristic, không thực thi logic bên trong hàm. Hàm helper chỉ được quét các mẫu nguy hiểm (`user_metadata`, ghi `app_metadata`, đọc bảng mà user ghi được); phần còn lại ra dòng `review`.
 - Không có kiểu cột và column grant trong export, nên CLI không biết một cột đã bị khóa bằng column grant hay trigger. Trường hợp đó có thể bị báo nhầm.
 - Ngoài phạm vi: schema khác `public` (kể cả policy của Storage), Edge Functions, code client.
-- Đã đối chiếu trên một project Supabase thật (Postgres 17.12): export trùng từng dòng với PGlite, kết quả CLI giống hệt. Cả 6 exploit khai thác được qua REST API thật và bị chặn sau `fix.sql` (`test/rest/exploit-rest.mjs`, xem [audit/report.md](audit/report.md)). Project cũ chạy Postgres 15 thì chưa kiểm: deparse ở đó có thể khác.
+- Đã đối chiếu trên một project Supabase thật (Postgres 17.12): export trùng từng hàng với PGlite (chỉ khác cách quote CSV), kết quả CLI giống hệt. Cả 6 exploit khai thác được qua REST API thật và bị chặn sau `fix.sql` (`test/rest/exploit-rest.mjs`, xem [audit/report.md](audit/report.md)). Project cũ chạy Postgres 15 thì chưa kiểm: deparse ở đó có thể khác.
+- Không dò live. `rlscheck` không gọi API của project bằng anon key: kiểu dò đó gửi request vào app đang chạy của người khác, nên cố ý bỏ ra.
 
 ## License
 
