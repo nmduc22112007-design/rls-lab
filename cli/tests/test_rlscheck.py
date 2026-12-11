@@ -1,14 +1,22 @@
 """rlscheck against the lab and against red-team variants (cli/tests/variants/*.sql, applied on the fixed lab).
 Every MISSED variant was proven exploitable in PGlite before it became a test; every SAFE one was proven to block
-the attack. Run: python -m unittest discover -s cli/tests"""
+the attack. Run: python -m unittest discover -s cli/tests
+
+Round numbers in the docstrings follow docs/writeup.md. Variant file names and their first-line comments use the
+internal numbering, which counted the rules written between rounds 2 and 3 as a round: r2_ = round 2, r4_ = rules
+written before round 3, r5_ = round 3, r6_ = rules written before round 4, r7_ = round 4, r8_-r12_ = round 5,
+r13_ = round 6 (its files say "red-team round 7"). Unprefixed variants come from rounds 1 and 2; r3_ came from the
+real project."""
 import csv
 import io
 import re
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rlscheck  # noqa: E402
@@ -180,7 +188,7 @@ class MissedByV2(unittest.TestCase):
 
 
 class DatabaseRules(unittest.TestCase):
-    """Round 4: dynamic SQL, auth.users exposure, hard-coded secrets, SECURITY DEFINER without search_path.
+    """Rules written before red-team round 3 (r4_): dynamic SQL, auth.users exposure, hard-coded secrets, SECURITY DEFINER without search_path.
     Exploits proven in PGlite: search_notes() leaked alice's notes to mallory; anon read every email through
     user_directory and resolved emails to ids through find_user()."""
     EXPECTED = {
@@ -240,7 +248,7 @@ class DatabaseRules(unittest.TestCase):
 
 
 class RedTeamRound4(unittest.TestCase):
-    """Bypasses and false alarms found by attacking the round-4 rules (scratch PoCs, then these variants).
+    """Bypasses and false alarms found in red-team round 3 by attacking the r4_ rules (scratch PoCs, then these variants).
     Tables the variants add are outside the lab matrix; that medium finding is an older rule, so it is left out."""
     MISSES = {
         'r5_comment_apostrophe': {('critical', 'search_my_notes()', ())},     # apostrophe in a -- comment
@@ -416,7 +424,7 @@ class CallerChosenTable(unittest.TestCase):
 
 
 class CallerChosenTableRedTeam(unittest.TestCase):
-    """Round 5: two agents attacked the caller-chosen-table rule; every case was run in PGlite."""
+    """Red-team round 4: two agents attacked the caller-chosen-table rule; every case was run in PGlite."""
     MISSES = {
         'r7_sql_in_variable': {'count_rows()', 'peek_table()'},        # query built in a variable first
         'r7_empty_check': {'table_export()'},                          # p = '' is validation, not a list
@@ -483,7 +491,7 @@ class LastTwoGaps(unittest.TestCase):
 
 
 class LastTwoGapsRedTeam(unittest.TestCase):
-    """Round 6: false alarms and a bad hint, each checked in PGlite."""
+    """Red-team round 5: false alarms and a bad hint, each checked in PGlite."""
 
     def rows(self, v, words):
         return {(f.severity, f.table) for f in analyze(v) if any(w in f.problem for w in words)}
@@ -524,7 +532,7 @@ class LastTwoGapsRedTeam(unittest.TestCase):
 
 
 class InvokerPolicyHelpers(unittest.TestCase):
-    """PoC (red-team round 6, PGlite): an invoker policy helper read carol's temporary team_members."""
+    """PoC (red-team round 5, PGlite): an invoker policy helper read carol's temporary team_members."""
 
     def test_invoker_policy_helper_is_low(self):
         for v in ('r11_pgtemp_invoker_policy_helper', 'r11_pgtemp_invoker_no_set'):
@@ -550,3 +558,458 @@ class ExecuteStrings(unittest.TestCase):
     def test_qualified_execute_text_stays_quiet(self):
         self.assertFalse([f for f in analyze('r12_safe_execute_strings') if 'pg_temp' in f.problem])
 
+
+
+class PolicyCoreRound13(unittest.TestCase):
+    """Red-team round 6, policy core: each variant was run in PGlite (safe ones blocked the attack, misses leaked)."""
+
+    @staticmethod
+    def core(name):
+        return serious([f for f in analyze(name) if 'not in the access matrix' not in f.problem])
+
+    @staticmethod
+    def ctx(spec, roles=frozenset({'authenticated'}), table='t', text_ids=False):
+        return rlscheck.Ctx(table, spec, set(roles), text_ids)
+
+    def test_safe_variants_stay_quiet(self):
+        for name in ('r13_inline_user_roles', 'r13_team_role_in', 'r13_restrictive_owner', 'r13_join_membership',
+                     'r13_any_array', 'r13_claims_sub'):
+            with self.subTest(name):
+                self.assertEqual(self.core(name), set())
+
+    def test_inline_role_table_is_review_and_writable_role_table_is_high(self):  # PC-1
+        self.assertIn('user_roles', text(analyze('r13_inline_user_roles'), 'review'))
+        self.assertEqual(self.core('r13_inline_user_roles_writable'), {('high', 'user_roles', ('insert',))})
+        self.assertIn('Admins manage settings', text(analyze('r13_inline_user_roles_writable'), 'high'))
+        # a sub-select that binds the caller but checks no role or flag is still no admin check
+        e = rlscheck.norm('(EXISTS ( SELECT 1 FROM profiles p WHERE (p.id = ( SELECT auth.uid() AS uid))))')
+        self.assertEqual(rlscheck.check(e, ['admin'], self.ctx({})).severity, 'high')
+
+    def test_role_list_matches_the_allowed_roles(self):  # PC-2
+        spec = {'membership_table': 'team_members', 'team_column': 'team_id'}
+        e = rlscheck.norm("(EXISTS ( SELECT 1 FROM team_members m WHERE ((m.team_id = t.team_id) AND "
+                          "(m.user_id = ( SELECT auth.uid() AS uid)) AND "
+                          "(m.role = ANY (ARRAY['owner'::text, 'admin'::text])))))")
+        self.assertIsNone(rlscheck.check(e, ['team:owner', 'team:admin'], self.ctx(spec)))
+        self.assertEqual(rlscheck.check(e, ['team:owner'], self.ctx(spec)).severity, 'high')
+
+    def test_restrictive_policy_that_enforces_the_matrix_downgrades(self):  # PC-3
+        info = text(analyze('r13_restrictive_owner'), 'info')
+        self.assertIn('notes: only own rows', info)
+        self.assertEqual(self.core('r13_restrictive_wrong_roles'), {('high', 'notes', ('select',))})
+
+    def test_user_metadata_in_restrictive_policy_is_critical(self):  # PC-4
+        self.assertEqual(self.core('r13_restrictive_usermeta'),
+                         {('critical', 'docs', ('select', 'insert', 'update', 'delete'))})
+        self.assertIn('restrictive policy', text(analyze('r13_restrictive_usermeta'), 'critical'))
+
+    def test_any_array_membership_is_judged(self):  # PC-6
+        self.assertEqual(self.core('r13_any_array_unbound'), {('high', 'projects', ('select',))})
+        self.assertIn("not tied to this row's team", text(analyze('r13_any_array_unbound'), 'high'))
+        self.assertNotIn('ARRAY()', ' '.join(f.problem for f in analyze('r13_any_array')))
+
+    def test_text_id_hint_works_for_uuid_columns(self):  # PC-7
+        p = rlscheck.check('(owner_id = auth.jwt())', ['owner'], self.ctx({'owner_column': 'owner_id'}, text_ids=True))
+        self.assertIn('owner_id = (select auth.uid())', p.hint)
+        self.assertIn("owner_id = (select auth.jwt()->>'sub')", p.hint)
+
+    def test_not_null_jwt_or_role_lets_anon_through(self):  # PC-8
+        got = [f for f in analyze('r13_jwt_not_null') if f.table == 'feedback' and f.severity == 'high']
+        self.assertEqual(len(got), 2)
+        self.assertIn('to authenticated', got[0].hint)
+        for ok in ('(auth.uid() IS NOT NULL)', "(auth.role() = 'authenticated')"):
+            with self.subTest(ok):
+                self.assertIsNone(rlscheck.check(ok, ['authenticated'], self.ctx({}, roles={'public'})))
+
+
+class FunctionsRound13(unittest.TestCase):
+    """Red-team round 6, functions: each variant was run in PGlite (misses leaked rows, safe ones blocked the attack)."""
+
+    @staticmethod
+    def rows(name, fn=None, words=()):
+        return {(f.severity, f.table) for f in analyze(name)
+                if f.table.endswith('()') and (fn is None or f.table == fn) and all(w in f.problem for w in words)}
+
+    @classmethod
+    def worst(cls, name, fn):
+        sev = [s for s, _ in cls.rows(name, fn)]
+        return min(sev, key=rlscheck.SEVERITIES.index) if sev else None
+
+    def test_same_name_helper_is_followed(self):  # fn-misses-1
+        for fn in ('row_count()', 'table_rows()'):
+            with self.subTest(fn):
+                self.assertEqual(self.rows('r13_fn_same_name', fn, ['SQL injection']), {('critical', fn)})
+        low = text(analyze('r13_fn_same_name'), 'low')
+        self.assertIn('reached from /rest/v1/rpc/row_count', low)
+        self.assertNotIn('not callable through the API', low)
+
+    def test_reads_through_views_and_invoker_helpers(self):  # fn-misses-2
+        for fn in ('latest_notes()', 'notes_by_owner()'):
+            with self.subTest(fn):
+                self.assertEqual(self.rows('r13_fn_via_view', fn, ['returns data from notes']), {('high', fn)})
+
+    def test_auth_uid_as_default_or_log_is_no_check(self):  # fn-misses-3
+        for fn in ('get_notes()', 'export_notes()'):
+            with self.subTest(fn):
+                got = [f for f in analyze('r13_fn_coalesce_uid') if f.table == fn and f.severity == 'high']
+                self.assertEqual(len(got), 1)
+                self.assertIn('it has no caller check', got[0].problem)
+                self.assertNotIn('signed in', got[0].problem)
+
+    def test_owner_checks_stay_low(self):  # fn-misses-2/3 false-alarm probes
+        for fn in ('create_note()', 'my_notes()', 'get_notes2()'):
+            with self.subTest(fn):
+                self.assertEqual(self.worst('r13_fn_safe_owner_checks', fn), 'low')
+
+    def test_quoted_names_and_search_path_auth(self):  # fn-misses-4
+        got = self.rows('r13_fn_quoted_names', words=['returns data from'])
+        self.assertEqual(got, {('critical', 'list_emails()'), ('critical', 'all_emails()'),
+                               ('high', 'all_notes()'), ('high', 'user_id_by_email()')})
+
+    def test_string_agg_registry(self):  # fn-misses-5
+        for v in ('r13_fn_string_agg_writable', 'r13_fn_string_agg_readonly'):
+            with self.subTest(v):
+                self.assertFalse(self.rows(v, words=['SQL injection']))
+        self.assertEqual(self.rows('r13_fn_string_agg_writable', words=['API roles can write']), {('high', 'search_union()')})
+        self.assertFalse(self.rows('r13_fn_string_agg_readonly', words=['API roles can write']))
+        self.assertEqual(self.rows('r13_fn_stored_filter', words=['SQL injection']), {('critical', 'k_filter()')})
+
+    def test_schema_from_user_metadata_or_header(self):  # fn-misses-6
+        for fn in ('tenant_rows()', 'tenant_rows_hdr()'):
+            with self.subTest(fn):
+                self.assertEqual(self.rows('r13_fn_jwt_schema', fn, ['caller chooses the table']), {('high', fn)})
+
+    def test_array_registry(self):  # fn-misses-7
+        for v in ('r13_fn_array_registry', 'r13_fn_array_registry_logged'):
+            with self.subTest(v):
+                self.assertEqual(self.rows(v, words=['API roles can write']), {('high', 'search_all()')})
+
+    def test_dollar_quotes_and_unnamed_parameters(self):  # fn-misses-8
+        for fn in ('count_rows()', 'peek()', 'dump_table()'):
+            with self.subTest(fn):
+                self.assertEqual(self.rows('r13_fn_dollar_quote', fn, ['caller chooses the table']), {('high', fn)})
+
+    def test_caller_check_inside_a_helper(self):  # FN-1
+        for fn in ('admin_list_users()', 'admin_all_notes()', 'my_team_projects()'):
+            with self.subTest(fn):
+                self.assertEqual(self.worst('r13_fn_helper_guard', fn), 'low')
+        self.assertIn('is_admin()', text(analyze('r13_fn_helper_guard'), 'low'))
+        self.assertEqual(self.worst('r13_fn_helper_guard_weak', 'meta_admin_notes()'), 'high')
+        self.assertEqual(self.worst('r13_fn_helper_guard_weak', 'signed_in_notes()'), 'high')
+
+    def test_quoted_catalog_column_list(self):  # FN-4 (2)
+        self.assertFalse(self.rows('r13_fn_catalog_cols', words=['SQL injection']))
+
+    def test_case_folded_allow_list(self):  # FN-5
+        self.assertFalse(self.rows('r13_fn_lower_guard', words=['caller chooses the table']))
+        self.assertEqual(self.rows('r13_fn_lower_guard_loose', words=['caller chooses the table']), {('high', 'count_rows()')})
+        g = rlscheck._parse("if length(p) not in ('#0') then raise exception '#1'; end if;", 'p text')
+        self.assertIn('p', g[2])
+
+    def test_caller_table_rpc_has_no_reads_no_table_row(self):  # DOC-5
+        self.assertNotIn('reads no table', ' '.join(f.problem for f in analyze('r6_caller_table')))
+
+
+class PgTempRound13(unittest.TestCase):
+    """Red-team round 6, pg_temp and relations: each variant was run in PGlite (misses were shadowed by a temporary
+    table, safe ones were not)."""
+
+    @staticmethod
+    def pg(name, fn=None):
+        return [f for f in analyze(name) if 'pg_temp' in f.problem and (fn is None or f.table == fn)]
+
+    def test_raise_using_and_call_arguments_are_not_tables(self):  # FN-2, FN-3
+        self.assertFalse(self.pg('r13_pgtemp_not_tables'))
+        self.assertEqual(rlscheck.unqualified_relations('select * from generate_series(1, p_n) g, t2'), ['t2'])
+
+    def test_user_path_hint_keeps_quotes(self):  # FN-7, SP7-7
+        for fn in ('my_note_count()', 'p1_is_member()'):
+            with self.subTest(fn):
+                got = self.pg('r13_pgtemp_user_path', fn)
+                self.assertEqual({f.severity for f in got}, {'low'})
+                self.assertIn('search_path = "$user", public', got[0].hint)
+                self.assertNotIn('= $user', got[0].hint)
+
+    def test_own_temp_table(self):  # FN-7
+        got = self.pg('r13_pgtemp_own_temp')
+        self.assertEqual({(f.severity, f.table) for f in got}, {('low', 'dedupe_my_notes()')})
+        self.assertIn('IF NOT EXISTS', got[0].problem)
+        self.assertNotIn('public.staged_notes', got[0].hint)
+        self.assertNotIn('public, pg_temp', got[0].hint)
+
+    def test_dotted_guc_and_pg_temp_after_public(self):  # SP7-6
+        got = self.pg('r13_pgtemp_guc')
+        self.assertEqual({(f.severity, f.table) for f in got}, {('low', 'p5_is_member()')})
+        self.assertNotIn('plpgsql', got[0].problem + got[0].hint)
+
+    def test_helper_with_its_own_search_path(self):  # SP7-8
+        got = self.pg('r13_pgtemp_helper_path')
+        self.assertEqual({(f.severity, f.table) for f in got}, {('low', 'p4_is_member()')})
+        self.assertIn('p4_helper', got[0].problem)
+        self.assertIn('alter function private.p4_helper(p_team uuid) set search_path = public, pg_temp', got[0].hint)
+
+    def test_policy_helper_matched_by_schema(self):  # FN-8
+        self.assertFalse(self.pg('r13_pgtemp_name_clash'))
+
+    def test_constant_names_in_execute(self):  # KL-5
+        got = self.pg('r13_pgtemp_dyn_const')
+        self.assertEqual({(f.severity, f.table) for f in got},
+                         {('low', 'is_member()'), ('low', 'is_member_b()'), ('low', 'my_row_counts()')})
+        self.assertIn('notes, posts', ' '.join(f.problem for f in got if f.table == 'my_row_counts()'))
+
+
+class SecretsRound13(unittest.TestCase):
+    """Red-team round 6, secrets: as anon, select prosrc from pg_proc returned each MISS value in PGlite. The SAFE
+    variant holds public constants under *_key / *token* names. private.f7 (a literal compared directly to the input)
+    is left out on purpose: that literal is the accepted token, so the finding is right."""
+
+    @staticmethod
+    def secrets(name):
+        return {(f.severity, f.table) for f in analyze(name) if 'in its source' in f.problem
+                or 'in a comment' in f.problem}
+
+    def test_webhook_urls_and_json_headers(self):  # SP7-1
+        self.assertEqual(self.secrets('r13_secret_in_url_json'),
+                         {('high', 'notify_discord()'), ('high', 'notify_tg()'),
+                          ('medium', 'call_hook()'), ('medium', 'call_hook2()')})
+        self.assertNotIn('Fo7Fo7', ' '.join(f.problem for f in analyze('r13_secret_in_url_json')))
+        self.assertTrue(rlscheck.secrets_in("select 'https://x.test/hook?token=" + 'Ab1' * 8 + "'"))
+        self.assertTrue(rlscheck.secrets_in("select 'https://hooks.slack.com/services/T0FAKE000/B0FAKE000/" + 'Fa1' * 8 + "'"))
+
+    def test_positional_crypto_key(self):  # SP7-3
+        got = [f for f in analyze('r13_secret_crypto_key') if 'in its source' in f.problem]
+        self.assertEqual({(f.severity, f.table) for f in got}, {('medium', 'read_ssn()'), ('medium', 'sign_payload()')})
+        self.assertIn('pgp_sym_decrypt', ' '.join(f.problem for f in got))
+
+    def test_key_in_comment(self):  # SP7-4
+        got = [f for f in analyze('r13_secret_in_comment') if f.table == 'stripe_call()']
+        self.assertEqual({f.severity for f in got}, {'high'})
+        self.assertIn('in a comment', got[0].problem)
+
+    def test_real_secrets_with_odd_shapes_stay_reported(self):  # SP7-2 / FN-6 controls
+        self.assertEqual(self.secrets('r13_secret_shaped_values'),
+                         {('medium', f) for f in ('c1_aws()', 'c2_db()', 'c3_smtp()', 'c4_redis()', 'c5_conn()')})
+
+    def test_lookalikes_stay_quiet(self):  # SP7-2, FN-6
+        self.assertEqual(serious(analyze('r13_safe_key_lookalikes')), set())
+
+
+class ExportRound13(TempFiles):
+    """Red-team round 6, export: rows for column grants, column types, CHECK constraints, triggers and argument
+    defaults. Each MISS was exploited in PGlite and each SAFE one blocked the attack (role change refused, enum or
+    CHECK rejected admin_settings). Exports made before these rows keep the old behaviour (RealSupabase)."""
+
+    @staticmethod
+    def rows(name, table, words=''):
+        return [f for f in analyze(name) if f.table == table and words in f.problem]
+
+    def test_column_grant_on_role(self):  # KL-1
+        got = [f for f in self.rows('r13_col_grant_role', 'team_members') if f.severity == 'high']
+        self.assertEqual(len(got), 1)
+        self.assertIn('including role:', got[0].problem)
+        self.assertIn('promote themselves', got[0].problem)
+        self.assertNotIn('another team', got[0].problem)
+        self.assertNotIn('team_members', {t for _, t, _ in serious(analyze('r13_col_grant_muted'))})
+
+    def test_trigger_lock(self):  # KL-2
+        got = self.rows('r13_trigger_lock', 'team_members')
+        self.assertEqual({f.severity for f in got}, {'review'})
+        self.assertIn('team_members_freeze', got[0].problem)
+        partial = [f for f in self.rows('r13_trigger_partial', 'team_members') if f.severity == 'high']
+        self.assertEqual(len(partial), 1)
+        self.assertIn('including team_id:', partial[0].problem)
+        self.assertNotIn('promote', partial[0].problem)
+        update_of = [f for f in self.rows('r13_trigger_update_of', 'team_members') if f.severity == 'high']
+        self.assertEqual(len(update_of), 1)
+        self.assertIn('including role, team_id', update_of[0].problem)
+
+    def test_registry_limited_by_enum_or_check(self):  # KL-3
+        for name in ('r13_enum_registry', 'r13_check_registry'):
+            with self.subTest(name):
+                self.assertFalse(self.rows(name, 'export_report()', 'API roles can write'))
+        for name in ('r13_check_length', 'r13_enum_sensitive'):
+            with self.subTest(name):
+                got = self.rows(name, 'export_report()', 'API roles can write')
+                self.assertEqual({f.severity for f in got}, {'high'})
+                self.assertNotIn('no column types', got[0].problem)
+        self.assertIn('admin_settings', self.rows('r13_enum_sensitive', 'export_report()', 'API roles can write')[0].problem)
+
+    def test_registry_writable_through_column_grant(self):  # KL-4
+        got = self.rows('r13_col_grant_registry', 'export_report()', 'API roles can write')
+        self.assertEqual({f.severity for f in got}, {'high'})
+        self.assertIn('report_defs: suggest', got[0].problem)
+        got = self.rows('r13_col_grant_authority', 'user_roles', 'admin access is decided')
+        self.assertEqual({f.severity for f in got}, {'high'})
+
+    def test_secret_in_argument_default(self):  # SP7-5
+        got = self.rows('r13_arg_default_secret', 'send_mail()')
+        self.assertEqual({f.severity for f in got}, {'medium'})
+        self.assertIn('argument default', got[0].problem)
+        self.assertNotIn('FakeMailKey1234567890', got[0].problem)
+
+    def test_policy_named_like_a_marker_row(self):  # R7-ROB-5
+        for name in ('r13_policy_named_rls', 'r13_policy_named_view'):
+            with self.subTest(name):
+                self.assertIn(('high', 'notes', ('select',)), serious(analyze(name)))
+                self.assertFalse([f for f in analyze(name) if 'security_invoker' in f.hint])
+                self.assertTrue(rlscheck.load_export(HERE / 'fixtures' / f'{name}.csv').rls['notes'])
+
+    def test_unknown_marker_rows_are_not_policies(self):  # KL-6
+        path = self.temp('.csv', 'object,kind,detail,roles,using_expr,check_expr,permissive\n'
+                                 'notes,(rls),true,,,,\n'
+                                 'notes,(future row),x,,,,\n'
+                                 'notes,(rls),SELECT,{anon},true,,PERMISSIVE\n')
+        ex = rlscheck.load_export(path)
+        self.assertEqual([p.name for p in ex.policies], ['(rls)'])
+        self.assertTrue(ex.rls['notes'])
+
+
+class RobustnessRound13(TempFiles):
+    """Red-team round 6, robustness: inputs from ordinary Windows tools or large real projects that crashed the run,
+    got the export rejected, or took tens of seconds. In PGlite the MISS variants were exploitable (another user's
+    notes, the anon key reading leaky), so rejecting or crashing hid a real hole."""
+
+    def test_report_is_utf8_on_a_cp1252_pipe(self):  # R7-ROB-1
+        buf = io.BytesIO()
+        pipe = io.TextIOWrapper(buf, encoding='cp1252', newline='')
+        with redirect_stdout(pipe), redirect_stderr(io.StringIO()):
+            code = rlscheck.main([str(HERE / 'fixtures' / 'r13_vn_policy_name.csv'), str(LAB_MATRIX)])
+            pipe.flush()
+        self.assertEqual(code, 1)
+        self.assertIn('| HIGH | notes | Người dùng xem ghi chú |', buf.getvalue().decode('utf-8'))
+
+    def test_crash_while_rendering_exits_3(self):  # R7-ROB-1: never exit 1 on a crash
+        with mock.patch.object(rlscheck, 'render', side_effect=RuntimeError('boom')):
+            self.assertEqual(exit_code(HERE / 'fixtures' / 'lab-fixed.csv', LAB_MATRIX, '--fail-on', 'never'), 3)
+
+    def test_large_function_source_is_read(self):  # R7-ROB-2
+        rows = (HERE / 'fixtures' / 'lab-vulnerable.csv').read_text(encoding='utf-8')
+        big = '"public.big()","(function)","invoker;search_path=","{}","select 1 /*' + 'x' * 200_000 + '*/","integer","f"\n'
+        found = rlscheck.analyze(rlscheck.load_export(self.temp('.csv', (rows + big).encode())), rlscheck.load_matrix(LAB_MATRIX))
+        self.assertLessEqual(serious(analyze('lab-vulnerable')), serious(found))
+
+    def test_matrix_with_bom(self):  # R7-ROB-3: PowerShell 5.1 Set-Content -Encoding utf8, Notepad "UTF-8 with BOM"
+        tables = rlscheck.load_matrix(self.temp('.toml', '\ufeff[tables.notes]\nselect = "anyone"\n'))
+        self.assertEqual(tables['notes']['select'], ['anyone'])
+
+    def test_utf16_export(self):  # R7-ROB-4: Windows PowerShell 5.1 "> export.csv" writes UTF-16LE with a BOM
+        rows = (HERE / 'fixtures' / 'lab-vulnerable.csv').read_text(encoding='utf-8')
+        for content in [rows.encode('utf-16'), '\ufeff'.encode('utf-16-be') + rows.encode('utf-16-be')]:
+            with self.subTest(content[:2]):
+                found = rlscheck.analyze(rlscheck.load_export(self.temp('.csv', content)), rlscheck.load_matrix(LAB_MATRIX))
+                self.assertEqual(serious(found), serious(analyze('lab-vulnerable')))
+
+    def test_many_tainted_variables_stay_fast(self):  # R7-ROB-6: was about 10 s
+        start = time.perf_counter()
+        got = [f for f in analyze('r13_many_tainted_vars') if f.table == 'big_fn()' and f.severity == 'critical']
+        self.assertLess(time.perf_counter() - start, 3)
+        self.assertTrue(got)
+
+
+class EveryVariant(unittest.TestCase):
+    """DOC-1/DOC-2: the README promises that every vulnerable variant gives exactly its expected findings at medium
+    and above and every safe variant gives none. The rule-focused classes above filter by message, so this class pins
+    the whole medium+ set of every variant they do not already pin exactly. A 'not in the access matrix' row stays in
+    the set: it is what a user would see. A variant whose first line is "-- SAFE" must give nothing at medium+;
+    each one ships a .toml for the tables it adds when the lab matrix does not cover them."""
+    EXPECTED = {
+        'r10_pgtemp_comma_join': set(),
+        'r10_pgtemp_helper': set(),
+        'r10_pgtemp_merge_using': {('high', 'prefs', ALL), ('medium', 'prefs', ())},
+        'r10_registry_definer_writer': {('high', 'export_report()', ()), ('medium', 'report_defs', ())},
+        'r10_registry_loop': {('high', 'search_everything()', ()), ('medium', 'search_sources', ())},
+        'r10_registry_select_into': {('high', 'run_report()', ()), ('medium', 'report_defs', ()), ('medium', 'report_runs', ())},
+        'r10_registry_view': {('high', 'export_report()', ()), ('medium', 'report_defs', ())},
+        'r11_pgtemp_invoker_no_set': set(),
+        'r11_pgtemp_invoker_policy_helper': set(),
+        'r12_pgtemp_execute_string': set(),
+        'r12_pgtemp_execute_variable': set(),
+        'r13_any_array_unbound': {('high', 'projects', ('select',))},
+        'r13_arg_default_secret': {('medium', 'send_mail()', ())},
+        'r13_check_length': {('high', 'export_report()', ()), ('medium', 'report_defs', ())},
+        'r13_col_grant_authority': {('high', 'user_roles', ('insert',))},
+        'r13_col_grant_registry': {('high', 'export_report()', ()), ('medium', 'report_defs', ())},
+        'r13_col_grant_role': {('high', 'team_members', ('update',))},
+        'r13_enum_sensitive': {('high', 'export_report()', ()), ('medium', 'report_defs', ())},
+        'r13_fn_array_registry': {('high', 'search_all()', ()), ('medium', 'search_sources', ())},
+        'r13_fn_array_registry_logged': {('high', 'search_all()', ()), ('medium', 'search_log', ()), ('medium', 'search_sources', ())},
+        'r13_fn_coalesce_uid': {('high', 'export_notes()', ()), ('high', 'get_notes()', ()), ('medium', 'rpc_log', ())},
+        'r13_fn_dollar_quote': {('high', 'count_rows()', ()), ('high', 'dump_table()', ()), ('high', 'peek()', ())},
+        'r13_fn_helper_guard_weak': {('high', 'meta_admin_notes()', ()), ('high', 'signed_in_notes()', ())},
+        'r13_fn_helper_log': {('high', 'all_notes_logged()', ()), ('high', 'all_notes_uid()', ()), ('medium', 'rpc_log', ())},
+        'r13_fn_jwt_schema': {('high', 'tenant_rows()', ()), ('high', 'tenant_rows_hdr()', ())},
+        'r13_fn_lower_guard_loose': {('high', 'count_rows()', ())},
+        'r13_fn_quoted_names': {('critical', 'all_emails()', ()), ('critical', 'list_emails()', ()), ('high', 'all_notes()', ()), ('high', 'user_id_by_email()', ())},
+        'r13_fn_same_name': {('critical', 'row_count()', ()), ('critical', 'table_rows()', ())},
+        'r13_fn_stored_filter': {('critical', 'k_filter()', ()), ('medium', 'saved_filters', ())},
+        'r13_fn_string_agg_writable': {('high', 'search_union()', ()), ('medium', 'search_sources', ())},
+        'r13_fn_via_view': {('high', 'latest_notes()', ()), ('high', 'notes_by_owner()', ())},
+        'r13_inline_user_roles_writable': {('high', 'user_roles', ('insert',))},
+        'r13_jwt_not_null': {('high', 'feedback', ('select',))},
+        'r13_many_tainted_vars': {('critical', 'big_fn()', ())},
+        'r13_pgtemp_dyn_const': set(),
+        'r13_pgtemp_helper_path': set(),
+        'r13_pgtemp_own_temp': set(),
+        'r13_pgtemp_user_path': set(),
+        'r13_policy_named_rls': {('high', 'notes', ('select',))},
+        'r13_policy_named_view': {('high', 'notes', ('select',))},
+        'r13_restrictive_usermeta': {('critical', 'docs', ALL)},
+        'r13_restrictive_wrong_roles': {('high', 'notes', ('select',))},
+        'r13_secret_crypto_key': {('medium', 'read_ssn()', ()), ('medium', 'sign_payload()', ())},
+        'r13_secret_in_comment': {('high', 'stripe_call()', ())},
+        'r13_secret_in_url_json': {('high', 'notify_discord()', ()), ('high', 'notify_tg()', ()), ('medium', 'call_hook()', ()), ('medium', 'call_hook2()', ())},
+        'r13_secret_shaped_values': {('medium', 'c1_aws()', ()), ('medium', 'c2_db()', ()), ('medium', 'c3_smtp()', ()), ('medium', 'c4_redis()', ()), ('medium', 'c5_conn()', ())},
+        'r13_trigger_partial': {('high', 'team_members', ('update',))},
+        'r13_trigger_update_of': {('high', 'team_members', ('update',))},
+        'r13_vn_policy_name': {('high', 'notes', ('select',))},
+        'r5_auth_identities': {('critical', 'get_linked_accounts()', ())},
+        'r5_comment_apostrophe': {('critical', 'search_my_notes()', ())},
+        'r5_definer_trigger': {('critical', 'count_tag()', ()), ('medium', 'note_tags', ())},
+        'r5_if_else_assign': {('critical', 'list_notes_sorted()', ())},
+        'r5_policy_secret': {('high', 'ingest_events', ('insert',)), ('medium', 'ingest_events', ())},
+        'r5_secret_shapes': {('high', 'control_api_key()', ()), ('high', 'embed_request()', ()), ('high', 'resend_headers()', ()), ('high', 'verify_stripe()', ())},
+        'r5_signed_in_guard': {('critical', 'get_all_users()', ())},
+        'r5_wrapper_helper': {('critical', 'filter_my_notes()', ())},
+        'r6_caller_table': {('high', 'export_table()', ()), ('high', 'first_row()', ()), ('high', 'table_rows()', ())},
+        'r7_any_guard': {('high', 'public_table_rows()', ())},
+        'r7_array_loop': {('high', 'rows_of()', ()), ('high', 'table_counts()', ())},
+        'r7_blocklist': {('high', 'table_dump()', ())},
+        'r7_case_sort': {('high', 'latest_rows()', ())},
+        'r7_caught_shapes': {('high', 'h_del()', ()), ('high', 'h_init()', ()), ('high', 'h_json()', ()), ('high', 'h_ns()', ()), ('high', 'h_over()', ()), ('high', 'h_pos()', ()), ('high', 'h_trunc()', ()), ('high', 'h_wrap()', ()), ('high', 'private_count()', ())},
+        'r7_concat_shapes': {('high', 'list_rows()', ()), ('high', 'list_rows2()', ())},
+        'r7_empty_check': {('high', 'table_export()', ())},
+        'r7_partition_name': {('high', 'events', ALL), ('high', 'h_partition_name()', ()), ('medium', 'events', ())},
+        'r7_positional': {('high', 'read_table_pos()', ())},
+        'r7_query_to_xml': {('high', 'row_count()', ()), ('high', 'table_xml()', ())},
+        'r7_schema_guarded_only': {('high', 'read_table()', ())},
+        'r7_select_into': {('high', 'table_head()', ())},
+        'r7_sql_in_variable': {('high', 'count_rows()', ()), ('high', 'peek_table()', ())},
+        'r7_table_injection': {('critical', 'row_count()', ())},
+        'r7_tenant_search_path': {('high', 'tenant_users()', ()), ('high', 'tenant_users2()', ())},
+        'r7_two_hop': {('high', 'table_sample()', ())},
+        'r8_registry_writable': {('high', 'export_report()', ()), ('medium', 'report_defs', ())},
+        'r8_search_path_pgtemp': set(),
+        'r9_hint_extensions': set(),
+        'r9_registry_admin_only': {('medium', 'report_defs', ())},
+        'r9_registry_owner_scoped': {('high', 'export_mine()', ()), ('medium', 'my_reports', ())},
+    }
+
+    @staticmethod
+    def variants():
+        return {p.stem: p.read_text(encoding='utf-8').startswith('-- SAFE') for p in (HERE / 'variants').glob('*.sql')}
+
+    def test_every_variant_is_pinned(self):
+        pinned = set(self.EXPECTED) | set(MissedByV1.EXPECTED) | set(MissedByV2.EXPECTED) | set(DatabaseRules.EXPECTED)
+        unpinned = {n for n, safe in self.variants().items() if not safe} - pinned
+        self.assertEqual(unpinned, set(), 'add the exact medium+ set of each new variant to EveryVariant.EXPECTED')
+        self.assertEqual(set(self.EXPECTED) - set(self.variants()), set())
+
+    def test_vulnerable_variants_exact(self):
+        for name, expected in self.EXPECTED.items():
+            with self.subTest(name):
+                self.assertEqual(serious(analyze(name)), expected)
+
+    def test_safe_variants_report_nothing_at_medium_or_above(self):
+        for name in sorted(n for n, safe in self.variants().items() if safe):
+            with self.subTest(name):
+                self.assertEqual(serious(analyze(name)), set())

@@ -1,0 +1,44 @@
+# Lab matrix plus the tables r5_safe_search_path adds, so the variant is judged on every table it creates.
+
+[tables.notes]
+owner_column = "owner_id"
+select = "owner"
+insert = "owner"
+update = "owner"
+delete = "owner"
+
+[tables.teams]
+team_column = "id"
+membership_table = "team_members"
+select = "team"
+
+[tables.team_members]
+owner_column = "user_id"
+team_column = "team_id"
+membership_table = "team_members"
+select = "owner"
+insert = "team:owner"
+
+[tables.projects]
+team_column = "team_id"
+membership_table = "team_members"
+select = "team"
+
+[tables.posts]
+owner_column = "author_id"
+select = "anyone"
+insert = "owner"
+update = "owner"
+delete = "owner"
+
+[tables.admin_settings]
+select = "admin"
+insert = "admin"
+update = "admin"
+delete = "admin"
+
+[tables.waitlist]
+insert = "anyone"
+
+[tables.profiles]
+# RLS on, no policies: no API access

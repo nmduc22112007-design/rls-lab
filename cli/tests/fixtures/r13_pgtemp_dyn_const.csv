@@ -1,0 +1,92 @@
+object,kind,detail,roles,using_expr,check_expr,permissive
+"(default S)","(grant anon)","USAGE",,,,
+"(default S)","(grant authenticated)","USAGE",,,,
+"(default f)","(grant anon)","EXECUTE",,,,
+"(default f)","(grant authenticated)","EXECUTE",,,,
+"(default r)","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"(default r)","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(column)","key",,"text",,
+"admin_settings","(column)","value",,"text",,
+"admin_settings","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(rls)","true",,,,
+"admin_settings","admin_settings: admins only","ALL","{authenticated}","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","PERMISSIVE"
+"notes","(column)","body",,"text",,
+"notes","(column)","created_at",,"timestamp with time zone",,
+"notes","(column)","id",,"uuid",,
+"notes","(column)","owner_id",,"uuid",,
+"notes","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"notes","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"notes","(rls)","true",,,,
+"notes","notes: owner only","ALL","{authenticated}","(owner_id = ( SELECT auth.uid() AS uid))","(owner_id = ( SELECT auth.uid() AS uid))","PERMISSIVE"
+"posts","(column)","author_id",,"uuid",,
+"posts","(column)","body",,"text",,
+"posts","(column)","id",,"uuid",,
+"posts","(column)","title",,"text",,
+"posts","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"posts","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"posts","(rls)","true",,,,
+"posts","posts: author delete","DELETE","{authenticated}","(author_id = ( SELECT auth.uid() AS uid))",,"PERMISSIVE"
+"posts","posts: author insert","INSERT","{authenticated}",,"(author_id = auth.uid())","PERMISSIVE"
+"posts","posts: author update","UPDATE","{authenticated}","(author_id = auth.uid())","(author_id = auth.uid())","PERMISSIVE"
+"posts","posts: public read","SELECT","{anon,authenticated}","true",,"PERMISSIVE"
+"private.is_member(p_team uuid)","(function)","definer;search_path=public","{anon,authenticated}","
+declare ok boolean;
+begin
+  execute format('select exists (select 1 from %I m where m.team_id = $1 and m.user_id = auth.uid())', 'team_members')
+    into ok using p_team;
+  return ok;
+end ","boolean","f"
+"private.is_member_b(p_team uuid)","(function)","definer;search_path=public","{anon,authenticated}","
+declare ok boolean;
+begin
+  execute 'select exists (select 1 from ' || quote_ident('team_members')
+       || ' m where m.team_id = $1 and m.user_id = auth.uid())' into ok using p_team;
+  return ok;
+end ","boolean","f"
+"projects","(column)","id",,"uuid",,
+"projects","(column)","name",,"text",,
+"projects","(column)","secret_roadmap",,"text",,
+"projects","(column)","team_id",,"uuid",,
+"projects","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"projects","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"projects","(rls)","true",,,,
+"projects","projects: team members read","SELECT","{authenticated}","(private.is_member(team_id) OR private.is_member_b(team_id))",,"PERMISSIVE"
+"public.my_row_counts()","(function)","definer;search_path=public","{anon,authenticated}","
+declare t text; n bigint; out jsonb := '{}';
+begin
+  foreach t in array array['notes', 'posts'] loop
+    execute format('select count(*) from %I where %I = auth.uid()', t,
+                   case t when 'notes' then 'owner_id' else 'author_id' end) into n;
+    out := out || jsonb_build_object(t, n);
+  end loop;
+  return out;
+end ","jsonb","f"
+"team_members","(check)","team_members_role_check",,"CHECK ((role = ANY (ARRAY['member'::text, 'owner'::text])))",,
+"team_members","(column)","role",,"text",,
+"team_members","(column)","team_id",,"uuid",,
+"team_members","(column)","user_id",,"uuid",,
+"team_members","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"team_members","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"team_members","(rls)","true",,,,
+"team_members","team_members: owners add members","INSERT","{authenticated}",,"((role = 'member'::text) AND (EXISTS ( SELECT 1
+   FROM team_members m
+  WHERE ((m.team_id = team_members.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)) AND (m.role = 'owner'::text)))))","PERMISSIVE"
+"team_members","team_members: read own memberships","SELECT","{authenticated}","(user_id = auth.uid())",,"PERMISSIVE"
+"teams","(column)","id",,"uuid",,
+"teams","(column)","name",,"text",,
+"teams","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"teams","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"teams","(rls)","true",,,,
+"teams","teams: members read","SELECT","{authenticated}","(EXISTS ( SELECT 1
+   FROM team_members m
+  WHERE ((m.team_id = teams.id) AND (m.user_id = auth.uid()))))",,"PERMISSIVE"
+"waitlist","(column)","created_at",,"timestamp with time zone",,
+"waitlist","(column)","email",,"text",,
+"waitlist","(column)","id",,"bigint",,
+"waitlist","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"waitlist","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"waitlist","(rls)","true",,,,
+"waitlist","waitlist: anyone can sign up","INSERT","{anon,authenticated}",,"true","PERMISSIVE"
+"waitlist_id_seq","(grant anon)","USAGE",,,,
+"waitlist_id_seq","(grant authenticated)","USAGE",,,,
