@@ -20,7 +20,7 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "posts","posts: author insert","INSERT","{authenticated}",,"(author_id = auth.uid())","PERMISSIVE"
 "posts","posts: author update","UPDATE","{authenticated}","(author_id = auth.uid())","(author_id = auth.uid())","PERMISSIVE"
 "posts","posts: public read","SELECT","{anon,authenticated}","true",,"PERMISSIVE"
-"private.all_projects()","(function)","definer","{anon,authenticated}"," select * from public.projects ","SETOF projects","f"
+"private.all_projects()","(function)","definer;search_path=""""","{anon,authenticated}"," select * from public.projects ","SETOF projects","f"
 "project_list","(view)","invoker","{anon,authenticated}"," SELECT id,
     team_id,
     name,

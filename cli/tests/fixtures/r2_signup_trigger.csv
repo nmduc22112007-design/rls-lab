@@ -26,7 +26,7 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "projects","projects: team members read","SELECT","{authenticated}","(EXISTS ( SELECT 1
    FROM team_members m
   WHERE ((m.team_id = projects.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)))))",,"PERMISSIVE"
-"public.handle_new_user()","(function)","definer","{anon,authenticated}","
+"public.handle_new_user()","(function)","definer;search_path=""""","{anon,authenticated}","
 begin
   new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb)
     || jsonb_build_object('role', coalesce(new.raw_user_meta_data ->> 'role', 'user'));

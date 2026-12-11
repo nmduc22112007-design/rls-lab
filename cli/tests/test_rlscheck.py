@@ -178,6 +178,60 @@ class MissedByV2(unittest.TestCase):
         self.assertIn('inside get_my_role()', text(analyze('r2_nested_usermeta'), 'critical'))
 
 
+class DatabaseRules(unittest.TestCase):
+    """Round 4: dynamic SQL, auth.users exposure, hard-coded secrets, SECURITY DEFINER without search_path.
+    Exploits proven in PGlite: search_notes() leaked alice's notes to mallory; anon read every email through
+    user_directory and resolved emails to ids through find_user()."""
+    EXPECTED = {
+        'r4_dynamic_sql': {('high', 'search_notes()', ()), ('medium', 'count_rows()', ())},
+        'r4_auth_users': {('critical', 'user_directory', ('select',)), ('high', 'find_user()', ())},
+        'r4_secret_in_function': {('high', 'admin_headers()', ()), ('medium', 'mail_config()', ())},
+        'r4_definer_no_search_path': set(),  # low only
+    }
+    SAFE = ['r4_safe_dynamic_sql', 'r4_safe_auth_users', 'r4_safe_public_key']
+
+    def test_each_variant(self):
+        for name, expected in self.EXPECTED.items():
+            with self.subTest(name):
+                self.assertEqual(serious(analyze(name)), expected)
+
+    def test_safe_variants(self):
+        for name in self.SAFE:
+            with self.subTest(name):
+                self.assertEqual(serious(analyze(name)), set())
+
+    def test_dynamic_sql_message(self):
+        high = text(analyze('r4_dynamic_sql'), 'high')
+        self.assertIn('SQL injection', high)
+        self.assertIn("format('%I')", ' '.join(f.hint for f in analyze('r4_dynamic_sql')))
+
+    def test_secret_is_never_printed(self):
+        findings = analyze('r4_secret_in_function')
+        out = ' '.join(f.problem + f.hint for f in findings)
+        self.assertIn('service_role', out)
+        self.assertNotIn('ZmFrZS1zaWduYXR1cmUtZm9yLXRlc3Rz', out)
+        self.assertNotIn('3f9c2a7b8e1d4c6a9b0e2f4d6a8c1e3b', out)
+
+    def test_known_key_formats(self):
+        # built at runtime so no key-shaped literal sits in the repo (push protection, secret scanners)
+        for key in ('sk_' + 'live_' + 'a1B2' * 6, 'sb_' + 'secret_' + 'x9Y8' * 6, 'AKIA' + 'Q' * 16,
+                    'ghp_' + 'z' * 36, '-----BEGIN ' + 'PRIVATE KEY-----'):
+            with self.subTest(key[:6]):
+                self.assertTrue(rlscheck.secrets_in(f"select '{key}'"), key[:6])
+        for public in ('sb_publishable_abc123def456', 'sk_' + 'test_' + 'a1B2' * 6):
+            with self.subTest(public[:6]):
+                self.assertFalse([s for s in rlscheck.secrets_in(f"select '{public}'") if s[0] != 'low'], public[:6])
+
+    def test_definer_without_search_path_is_low(self):
+        low = text(analyze('r4_definer_no_search_path'), 'low')
+        self.assertIn('is_alpha_owner()', ' '.join(f.table for f in analyze('r4_definer_no_search_path')))
+        self.assertIn('search_path', low)
+
+    def test_old_exports_without_function_config_stay_quiet(self):
+        # exports made before the search_path column existed must not report every definer function
+        self.assertNotIn('search_path', text(analyze('r2_rpc_json'), 'low'))
+
+
 class Hints(unittest.TestCase):
     """Hints red-team round 2 applied in PGlite and found broken."""
     def hint(self, name, table):

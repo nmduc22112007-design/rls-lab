@@ -12,8 +12,10 @@ Exit:   0 = nothing at or above --fail-on (default: high), 1 = findings, 2 = bad
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import io
+import json
 import re
 import sys
 import traceback
@@ -78,6 +80,7 @@ class Function:
     body: str
     returns: str
     kind: str = 'f'  # f function, p procedure
+    config: str | None = None  # SET options (search_path=...); None = export predates this column
 
     @property
     def sig(self):
@@ -154,9 +157,11 @@ def load_export(path):
             elif kind == '(function)':
                 head, _, args = obj.partition('(')
                 schema, _, name = head.rpartition('.')
+                mode, sep, config = detail.partition(';')
                 ex.functions.setdefault(name, []).append(Function(
-                    schema or 'public', name, args.removesuffix(')'), detail == 'definer', parse_roles(row['roles']),
-                    row['using_expr'] or '', row['check_expr'] or '', row['permissive'] or 'f'))
+                    schema or 'public', name, args.removesuffix(')'), mode == 'definer', parse_roles(row['roles']),
+                    row['using_expr'] or '', row['check_expr'] or '', row['permissive'] or 'f',
+                    config if sep else None))
             elif kind == '(view)':
                 ex.views[obj] = (detail, parse_roles(row['roles']), row['using_expr'] or '')
             else:
@@ -505,6 +510,142 @@ def tables_read(ex, body):
     return {m.group(1) for m in re.finditer(rf'\b(?:from|join)\s+(?:public\.)?"?({names})\b', body, re.I)}
 
 
+# ---------------------------------------------------------------- function source checks
+
+AUTH_USERS = re.compile(r'\bauth\.users\b', re.I)
+QUOTED = re.compile(r"\$(\w*)\$.*?\$\1\$|'(?:[^']|'')*'", re.S)  # dollar-quoted and '...' literals
+EXECUTE = re.compile(r'\bexecute\s+(?!on\b)(.+?)(?:;|$)', re.I | re.S)
+SAFE_QUOTE = re.compile(r'^(?:pg_catalog\.)?(?:quote_ident|quote_literal|quote_nullable)\s*\(', re.I)
+FORMAT_CALL = re.compile(r'^(?:pg_catalog\.)?format\s*\(', re.I)
+UNSAFE_FORMAT = re.compile(r'%(?:\d+\$)?-?\d*s')  # %s / %1$s splice text in; %I and %L quote it
+
+
+def _top_split(e, sep):
+    """Split e on sep outside parentheses (string literals are already masked)."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(e):
+        c = e[i]
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+        elif depth == 0 and e.startswith(sep, i):
+            parts.append(e[start:i])
+            start = i + len(sep)
+            i = start
+            continue
+        i += 1
+    parts.append(e[start:])
+    return [x.strip() for x in parts]
+
+
+def _unsafe_parts(expr, lits, assigned, depth=0):
+    """Pieces of a dynamic-SQL expression that splice unquoted input into the query text."""
+    bad = []
+    for part in _top_split(expr, '||'):
+        if re.fullmatch(r"'#\d+'", part) or SAFE_QUOTE.match(part):
+            continue
+        if FORMAT_CALL.match(part):
+            args = _top_split(part[part.index('(') + 1:part.rindex(')')], ',')
+            fmt = lits[int(args[0][2:-1])] if re.fullmatch(r"'#\d+'", args[0]) else ''
+            if not re.fullmatch(r"'#\d+'", args[0]):
+                bad.append(part)  # the format string itself is dynamic
+            elif UNSAFE_FORMAT.search(fmt) and (raw := [a for a in args[1:]
+                                                        if not (re.fullmatch(r"'#\d+'", a) or SAFE_QUOTE.match(a))]):
+                bad.append(f"format() %s with {', '.join(raw)}")
+            continue
+        name = part.strip('()').strip()
+        if re.fullmatch(r'\w+', name) and name.lower() in assigned and depth < 3:
+            bad += _unsafe_parts(assigned[name.lower()], lits, assigned, depth + 1)  # q := ...; execute q
+        else:
+            bad.append(part)
+    return bad
+
+
+def dynamic_sql(body):
+    """Unquoted input spliced into EXECUTEd SQL (plpgsql): the SQL-injection shapes."""
+    lits = []
+
+    def mask(m):
+        lits.append(m.group(0)[1:-1] if m.group(0).startswith("'") else m.group(0))
+        return f"'#{len(lits) - 1}'"
+    masked = QUOTED.sub(mask, body)
+    assigned = {m.group(1).lower(): m.group(2) for m in re.finditer(r'\b(\w+)\s*:=\s*(.+?);', masked, re.S)}
+    bad = []
+    for m in EXECUTE.finditer(masked):
+        stmt = re.split(r'\s+(?:into|using)\b', m.group(1), maxsplit=1, flags=re.I)[0]  # USING passes values safely
+        bad += _unsafe_parts(stmt, lits, assigned)
+    return [re.sub(r"'#(\d+)'", lambda x: short("'" + lits[int(x.group(1))] + "'", 30), b) for b in bad]
+
+
+SECRET_FORMATS = [  # (severity, label, pattern) for well-known key formats
+    ('high', 'Supabase secret key', r'\bsb_secret_[\w-]{16,}'),
+    ('high', 'Stripe live key', r'\b(?:sk|rk)_live_[0-9a-zA-Z]{16,}'),
+    ('low', 'Stripe test key', r'\b(?:sk|rk)_test_[0-9a-zA-Z]{16,}'),
+    ('high', 'AWS access key id', r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'),
+    ('high', 'GitHub token', r'\b(?:ghp|gho|ghu|ghs|ghr)_[0-9a-zA-Z]{30,}|\bgithub_pat_\w{30,}'),
+    ('high', 'Slack token', r'\bxox[abposr]-[\w-]{10,}'),
+    ('high', 'private key', r'-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----'),
+    ('medium', 'Google API key', r'\bAIza[\w-]{35}'),
+]
+JWT = re.compile(r'\beyJ[\w-]{10,}\.(eyJ[\w-]{10,})\.[\w-]{10,}')
+GENERIC_SECRET = re.compile(
+    r"""\b(?:api_?key|apikey|secret|token|passw(?:or)?d|pwd|auth)\w*['"]?(?:\s+\w+(?:\(\d+\))?)?\s*(?::=|=>|=|,)\s*'([^'\s]{16,})'""",
+    re.I)
+PUBLIC_VALUES = re.compile(r'^(?:sb_publishable_|pk_(?:live|test)_)')
+
+
+def _fingerprint(value):
+    return f'{value[:4]}... ({len(value)} chars)'
+
+
+def secrets_in(text):
+    """(severity, description) for secret-looking values; never the value itself."""
+    found, seen = [], set()
+    for severity, label, pattern in SECRET_FORMATS:
+        for m in re.finditer(pattern, text):
+            seen.add(m.group(0))
+            found.append((severity, f'{label} {_fingerprint(m.group(0))}'))
+    for m in JWT.finditer(text):
+        seen.add(m.group(0))
+        try:
+            payload = m.group(1)
+            role = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4))).get('role')
+        except (ValueError, AttributeError):
+            role = None
+        if role == 'anon':
+            continue  # the anon key ships in every frontend bundle
+        found.append(('high' if role == 'service_role' else 'medium',
+                      f"JWT with role {role or 'unknown'} {_fingerprint(m.group(0))}"
+                      + (', which bypasses RLS on every table,' if role == 'service_role' else '')))
+    for m in GENERIC_SECRET.finditer(text):
+        value = m.group(1)
+        if any(value in s for s in seen) or PUBLIC_VALUES.match(value) or value.startswith('#'):
+            continue
+        if re.search(r'\d', value) and re.search(r'[a-zA-Z]', value):
+            found.append(('medium', f'hard-coded credential {_fingerprint(value)}'))
+    return found
+
+
+def function_hygiene(ex):
+    """Checks that apply to every exported function, callable through the API or not."""
+    out = []
+    for f in sorted(all_functions(ex), key=lambda f: f.sig):
+        for severity, what in secrets_in(f.body):
+            out.append(Finding(severity, f'{f.name}()', '-', [],
+                               f'{f.sig} has a {what} in its source. Function source is readable by every '
+                               'database role and is kept in dumps and migration files',
+                               'Rotate it (it is already in your history), then read it at run time from Supabase Vault '
+                               '(vault.decrypted_secrets) or keep the call in an Edge Function.'))
+        if f.definer and f.config is not None and 'search_path=' not in f.config:
+            out.append(Finding('low', f'{f.name}()', '-', [],
+                               f'SECURITY DEFINER {f.sig} has no fixed search_path: unqualified names resolve '
+                               'through the caller\'s search_path, so a role that can create objects in a schema on '
+                               'it can make the function run their code with the owner\'s rights',
+                               f"alter function {f.sig} set search_path = ''; (then schema-qualify every name inside)"))
+    return out
+
+
 def object_findings(ex, tables, policy_calls):
     """Views and SECURITY DEFINER functions run with their owner's rights, so RLS does not apply to them."""
     out = []
@@ -514,7 +655,13 @@ def object_findings(ex, tables, policy_calls):
         if not readers or 'anyone' in tables.get(name, {}).get('select', []):
             continue
         who = ', '.join(sorted(readers))
-        if kind == 'materialized':
+        if kind != 'invoker' and AUTH_USERS.search(definition):
+            out.append(Finding('critical', name, '-', ['select'],
+                               f"view readable by {who} reads auth.users with its owner's rights: it exposes "
+                               'every account (emails, metadata)',
+                               f'revoke select on public.{qi(name)} from anon, authenticated; keep user data in a '
+                               'public.profiles table with RLS instead'))
+        elif kind == 'materialized':
             out.append(Finding('high', name, '-', ['select'],
                                f'materialized view readable by {who}: materialized views have no RLS at all',
                                f'revoke select on public.{qi(name)} from anon, authenticated;'))
@@ -535,9 +682,29 @@ def object_findings(ex, tables, policy_calls):
                                    'trigger copies user_metadata (set by the user at sign-up) into app_metadata, '
                                    'so every app_metadata check trusts user input',
                                    'Never derive roles from user_metadata; set them server-side with the service role.'))
+            if bad := dynamic_sql(f.body):
+                out.append(Finding('low', f'{f.name}()', '-', [],
+                                   f"trigger {f.sig} EXECUTEs SQL built from {', '.join(f'`{short(x, 40)}`' for x in bad[:3])}; "
+                                   'row values written by users can reach it',
+                                   "Quote input: format('%I') / format('%L') or EXECUTE ... USING."))
             continue  # trigger functions cannot be called through the API
         callers = f.executors & API_ROLES
-        if not (f.definer and f.schema == 'public' and callers and f.kind == 'f'):
+        exposed = f.schema == 'public' and callers and f.kind == 'f'
+        if bad := dynamic_sql(f.body):
+            spliced = ', '.join(f'`{short(x, 40)}`' for x in bad[:3])
+            fix = ("Quote input: format('%I') for identifiers, format('%L') or EXECUTE ... USING for values, "
+                   'or avoid dynamic SQL.')
+            if exposed:
+                where = f'callable by {", ".join(sorted(callers))} as /rest/v1/rpc/{f.name}'
+                out.append(Finding('high' if f.definer else 'medium', f'{f.name}()', '-', [],
+                                   f'SQL injection: {f.sig} is {where} and EXECUTEs SQL built from {spliced}; '
+                                   + ("it runs with its owner's rights, so the injected SQL bypasses RLS"
+                                      if f.definer else "the injected SQL runs with the caller's rights"), fix))
+                continue
+            out.append(Finding('low', f'{f.name}()', '-', [],
+                               f'{f.sig} EXECUTEs SQL built from {spliced}; it is not callable through the API, '
+                               'but check that no user-written value (row data, trigger NEW) reaches it', fix))
+        if not (f.definer and exposed):
             continue
         where = f'callable by {", ".join(sorted(callers))} as /rest/v1/rpc/{f.name}'
         if f.name in policy_calls:
@@ -551,7 +718,7 @@ def object_findings(ex, tables, policy_calls):
                                f'SECURITY DEFINER function {where} writes app_metadata, so users can change the '
                                'claims every app_metadata check trusts', hint))
             continue
-        read = sorted(tables_read(ex, f.body))
+        read = sorted(tables_read(ex, f.body) | ({'auth.users'} if AUTH_USERS.search(f.body) else set()))
         if AUTH_REF.search(f.body):
             severity, why = 'low', 'it reads the caller identity; check that it filters by it'
         elif WRITES.search(f.body):
@@ -675,7 +842,7 @@ def analyze(ex, tables):
             if spec[cmd] != ['none'] and not granted:
                 out.append(Finding('info', t, '-', [cmd], f"matrix allows {cmd} ({' or '.join(spec[cmd])}) "
                                    'but no policy grants it, so clients cannot do it'))
-    out += (object_findings(ex, tables, policy_calls) + membership_findings(ex, tables, api)
+    out += (object_findings(ex, tables, policy_calls) + function_hygiene(ex) + membership_findings(ex, tables, api)
             + authority_findings(ex, api, admin_calls) + grant_findings(ex.grants))
     return sorted(out, key=lambda f: (SEVERITIES.index(f.severity), f.table, f.policy))
 

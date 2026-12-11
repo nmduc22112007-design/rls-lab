@@ -24,8 +24,8 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "projects","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "projects","(rls)","true",,,,
 "projects","projects: team members read","SELECT","{authenticated}","is_member_of(team_id)",,"PERMISSIVE"
-"public.is_member_of(_team_id uuid)","(function)","definer","{anon,authenticated}"," select exists (select 1 from public.team_members where team_id = _team_id and user_id = (select auth.uid())) ","boolean","f"
-"public.is_owner_of(_team_id uuid)","(function)","definer","{anon,authenticated}"," select exists (select 1 from public.team_members where team_id = _team_id and user_id = (select auth.uid()) and role = 'owner') ","boolean","f"
+"public.is_member_of(_team_id uuid)","(function)","definer;search_path=""""","{anon,authenticated}"," select exists (select 1 from public.team_members where team_id = _team_id and user_id = (select auth.uid())) ","boolean","f"
+"public.is_owner_of(_team_id uuid)","(function)","definer;search_path=""""","{anon,authenticated}"," select exists (select 1 from public.team_members where team_id = _team_id and user_id = (select auth.uid()) and role = 'owner') ","boolean","f"
 "team_members","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(rls)","true",,,,
