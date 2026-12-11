@@ -112,19 +112,20 @@ What it checks:
 - members who can rewrite their own membership row (role, team); tables that decide admin access but that users can write;
 - views without `security_invoker`, materialized views, invoker views calling `SECURITY DEFINER` functions, `SECURITY DEFINER` RPCs with no caller check;
 - privileges RLS never filters (TRUNCATE, TRIGGER, REFERENCES, MAINTAIN), sequence grants, default privileges;
-- SQL injection in plpgsql: `EXECUTE` of text built with `||` or `format('%s')` from parameters, followed through variables, branches and private helpers called by an RPC (high if the function or helper is `SECURITY DEFINER`); `%I`, `%L`, `quote_*`, `USING`, `::regclass` and numeric/uuid parameters count as safe;
+- SQL injection in plpgsql: `EXECUTE` of text built with `||` or `format('%s')` from parameters, followed through variables, branches and private helpers called by an RPC, and `query_to_xml()` (critical if the function or helper is `SECURITY DEFINER`); `%I`, `%L`, `quote_*`, `USING`, `::regclass`, numeric/uuid parameters and values checked against a fixed list count as safe;
+- `SECURITY DEFINER` RPCs that let the caller pick the table (`%I`, `quote_ident`, `::regclass`, `set_config('search_path')`) without a fixed allow-list (high): quoting stops injection, not a caller naming `auth.users`;
 - views and RPCs that read `auth.users` or other auth tables (`identities`, `sessions`, `refresh_tokens`, ...) or `vault.decrypted_secrets` with owner rights; a "signed in?" check does not count as a filter;
 - hard-coded secrets in function source, view definitions and policies (service_role JWT, Supabase/Stripe/OpenAI/AWS/GitHub/... keys, `*_key`/`*_secret` literals, shared secrets compared with request headers), reported by prefix and length only; the anon key and publishable keys are not flagged;
 - `SECURITY DEFINER` functions without a fixed `search_path` (low).
 
-**How it was tested.** Three red-team rounds of two AI agents each attacked the CLI itself. Every case was executed on PGlite, either as a working exploit the CLI missed or as a safe policy it flagged wrongly. Each case became a variant in `cli/tests/variants/` (SQL applied on top of the fixed lab, with its own matrix when needed). The tests require each vulnerable variant to produce exactly the expected findings at medium and above, and each safe variant to produce nothing at medium or above. Regenerate the CSV fixtures with `npm run fixtures`.
+**How it was tested.** Four red-team rounds of two AI agents each attacked the CLI itself. Every case was executed on PGlite, either as a working exploit the CLI missed or as a safe policy it flagged wrongly. Each case became a variant in `cli/tests/variants/` (SQL applied on top of the fixed lab, with its own matrix when needed). The tests require each vulnerable variant to produce exactly the expected findings at medium and above, and each safe variant to produce nothing at medium or above. Regenerate the CSV fixtures with `npm run fixtures`.
 
 **Limits.**
 
 - It reads policy text with heuristics and does not execute function logic. Helper functions are only scanned for known-dangerous patterns (`user_metadata`, writes to `app_metadata`, reads of user-writable tables); everything else becomes a `review` line.
 - The export has no column types or column grants, so a column locked by a column grant or a trigger can still be reported.
 - Out of scope: schemas other than `public` (including Storage policies), Edge Functions, client code.
-- SQL-injection and secret checks are pattern matches on source text, not a data-flow analysis: a value that reaches `EXECUTE` through a table, a dynamic function name or an unusual helper can be missed, and an unknown key format is only found when its variable name says key/secret/token. Re-exports made before the `definer;<SET options>` column format skip the `search_path` check.
+- SQL-injection and secret checks are pattern matches on source text, not a data-flow analysis: a value that reaches `EXECUTE` through a table, a dynamic function name or an unusual helper can be missed, an allow-list is recognised only in common shapes (`not in (...)`, `<> all(...)`, `case ... else raise`, an anchored regex, a lookup table), a lookup table counts as safe only if API roles cannot write it (not checked), and an unknown key format is only found when its variable name says key/secret/token. Re-exports made before the `definer;<SET options>` column format skip the `search_path` check.
 - Verified on Postgres 17 only. Older projects on Postgres 15 may deparse policies differently.
 - No live probing. `rlscheck` does not call a project's API with the anon key; a probe like that sends requests to someone's running app, so it was left out on purpose.
 

@@ -579,15 +579,22 @@ def _unsafe(expr, d, stack=frozenset()):
         if (re.fullmatch(r"'#\d+'|-?\d+(?:\.\d+)?", part) or bare in d.safe or SAFE_CAST.search(part)
                 or (SAFE_QUOTE.match(part) and _call_args(part) is not None)):
             continue
+        if _is_constant(part, d):
+            continue
         if SAFE_WRAP.match(part) and (args := _call_args(part)) is not None:
             bad += [b for a in args for b in _unsafe(a, d, stack)]
             continue
         if FORMAT_CALL.match(part) and (args := _call_args(part)) is not None:
             if not re.fullmatch(r"'#\d+'", args[0]):
                 bad.append(part)  # the format string itself is dynamic
-            elif UNSAFE_FORMAT.search(d.lits[int(args[0][2:-1])]):
-                raw = [a for a in args[1:] if _unsafe(a, d, stack)]
-                bad += [f'format() %s with {a}' for a in raw]
+            else:  # only the arguments that land in a %s slot can splice text
+                pos = 0
+                for ph in PLACEHOLDER.finditer(d.lits[int(args[0][2:-1])]):
+                    if ph.group(2) == '%':
+                        continue
+                    pos = int(ph.group(1)) if ph.group(1) else pos + 1
+                    if ph.group(2) == 's' and pos < len(args) and _unsafe(args[pos], d, stack):
+                        bad.append(f'format() %s with {args[pos]}')
             continue
         if re.fullmatch(r'\w+', bare) and bare in d.assigned:
             if bare not in stack:  # v := v || ...: the accumulator itself is checked through its other assignments
@@ -597,8 +604,69 @@ def _unsafe(expr, d, stack=frozenset()):
     return bad
 
 
-def dynamic_sql(body, args=''):
-    """Unquoted text spliced into EXECUTEd SQL (plpgsql): the SQL-injection shapes."""
+NAME_TYPES = re.compile(r'^(?:text|varchar|character varying|char|character|bpchar|name|citext|json|jsonb|'
+                        r'regclass|regnamespace)\b', re.I)  # types that can carry a relation name chosen by the caller
+CATALOG = re.compile(r'\b(?:pg_catalog\.\w+|pg_(?:tables|class|views|namespace|matviews)|information_schema\.\w+)\b', re.I)
+LITERAL_LIST = re.compile(r"^\s*(?:array\s*\[)?\s*'#\d+'(?:\s*::\s*\w+(?:\[\])?)?(?:\s*,\s*'#\d+'(?:\s*::\s*\w+(?:\[\])?)?)*"
+                          r"\s*\]?\s*(?:::\s*\w+(?:\[\])?)?\s*$", re.I)
+CONTROL = re.compile(r'\b(?:foreach\s+(\w+)(?:\s+slice\s+\d+)?\s+in\s+array\s+([^;]+?)\s+loop'
+                     r'|for\s+(\w+)\s+in\s+(?!reverse\b)([^;]+?)\s+loop'
+                     r'|select\s+([^;]+?)\s+into\s+(?:strict\s+)?(\w+))\b', re.I | re.S)
+
+
+def _is_constant(expr, d, subquery=False):
+    """A literal, a CASE whose results are all literals, or a subquery over a non-catalog table: not caller text."""
+    e = expr.strip()
+    while e.startswith('(') and _call_args('x' + e) is not None:
+        e = e[1:-1].strip()
+    if re.fullmatch(r"'#\d+'(?:\s*::\s*\w+)?|null", e, re.I):
+        return True
+    if re.match(r'case\b', e, re.I) and re.search(r'\bend$', e, re.I):
+        results = re.findall(r'\b(?:then|else)\s+(.+?)(?=\s+(?:when|else|end)\b)', e, re.I | re.S)
+        return bool(results) and all(re.fullmatch(r"'#\d+'|null", r.strip(), re.I) for r in results)
+    return subquery and bool(re.match(r'select\b', e, re.I)) and not CATALOG.search(e) \
+        and bool(re.search(r'\bfrom\s+(?:\w+\.)?\w+\b(?!\s*\()', e, re.I))  # a table, not a set-returning function
+
+
+def _guarded(name, masked, d):
+    """name is checked against a fixed list: literal values (or a registry table), with the right polarity."""
+    n = re.escape(name)
+
+    def branch(end):  # text of the THEN branch after a condition ending at `end`
+        m = re.compile(r'\bthen\b(.*?)(?:\belsif\b|\belse\b|\bend\s+if\b|$)', re.I | re.S).search(masked, end)
+        return m.group(1) if m else ''
+
+    def fixed(lst):
+        lst = lst.strip()
+        if LITERAL_LIST.match(lst) and not any(d.lits[int(x)] == '' for x in re.findall(r"'#(\d+)'", lst)):
+            return True
+        if re.fullmatch(r'\w+', lst) and lst.lower() in d.assigned:
+            return all(LITERAL_LIST.match(e) for e in d.assigned[lst.lower()])
+        return bool(re.match(r'select\b', lst, re.I)) and not CATALOG.search(lst)
+    lhs = rf"\b{n}\b(?:\s*::\s*\w+)?\s*"
+    for m in re.finditer(lhs + r"(not\s+)?in\s*(\((?:[^()]|\([^()]*\))*\))", masked, re.I):
+        if fixed(m.group(2)[1:-1]) and bool(m.group(1)) == bool(re.search(r'\b(?:raise|return)\b', branch(m.end()), re.I)):
+            return True
+    for m in re.finditer(rf"(\bnot\s*\(?\s*)?{lhs}(=\s*any|<>\s*all|!=\s*all)\s*(\((?:[^()]|\([^()]*\))*\))", masked, re.I):
+        negative = bool(m.group(1)) or 'all' in m.group(2).lower()
+        if fixed(m.group(3)[1:-1]) and negative == bool(re.search(r'\b(?:raise|return)\b', branch(m.end()), re.I)):
+            return True
+    for m in re.finditer(lhs + r"(=|<>|!=|~\*?|!~\*?)\s*'#(\d+)'", masked, re.I):
+        lit, op = d.lits[int(m.group(2))], m.group(1)
+        if lit == '' or ('~' in op and not (lit.startswith('^') and lit.endswith('$'))):
+            continue
+        negative = op.startswith(('<', '!'))
+        if negative == bool(re.search(r'\b(?:raise|return)\b', branch(m.end()), re.I)):
+            return True
+    for m in re.finditer(rf"\b(not\s+)?exists\s*\(\s*(select\b(?:[^()]|\([^()]*\))*?=\s*{n}\b(?:[^()]|\([^()]*\))*)\)", masked, re.I):
+        if not CATALOG.search(m.group(2)) and bool(m.group(1)) == bool(re.search(r'\b(?:raise|return)\b', branch(m.end()), re.I)):
+            return True
+    m = re.search(rf"\bcase\s+{n}\s+when\b(.*?)\bend\s+case\b", masked, re.I | re.S)
+    return bool(m and re.search(r'\belse\b.*\braise\b', m.group(1), re.I | re.S))
+
+
+def _parse(body, args):
+    """Mask literals and comments; collect types, assignments, caller-controlled names and guards."""
     lits = []
 
     def mask(m):
@@ -608,26 +676,135 @@ def dynamic_sql(body, args=''):
         lits.append(t[2:-1] if t[0] in 'eE' else t[1:-1] if t[0] == "'" else t)
         return f"'#{len(lits) - 1}'"
     masked = TOKENS.sub(mask, body)
-    safe, assigned = set(), {}
+    safe, assigned, names = set(), {}, set()
     for a in _top_split(args, ','):
         words = re.sub(r'^(?:in|out|inout|variadic)\s+', '', a, flags=re.I).split(None, 1)
-        if len(words) == 2 and SAFE_TYPES.match(words[1].strip()):
-            safe.add(words[0].lower())
+        if len(words) == 2:
+            typ = re.sub(r'\s+default\b.*$', '', words[1].strip(), flags=re.I)
+            if SAFE_TYPES.match(typ):
+                safe.add(words[0].lower())
+            if NAME_TYPES.match(typ):
+                names.add(words[0].lower())
     if m := re.search(r'\bdeclare\b(.*?)\bbegin\b', masked, re.I | re.S):
-        for name, typ, init in DECLARED.findall(m.group(1)):
-            if SAFE_TYPES.match(typ.strip()):
-                safe.add(name.lower())
-            if init:
-                assigned.setdefault(name.lower(), []).append(init)
+        for decl in m.group(1).split(';'):  # one declaration per ';', several may share a line
+            for name, typ, init in DECLARED.findall(decl + ';'):
+                if SAFE_TYPES.match(typ.strip()):
+                    safe.add(name.lower())
+                if init:
+                    assigned.setdefault(name.lower(), []).append(init)
     for name, expr in ASSIGNED.findall(masked):
         assigned.setdefault(name.lower(), []).append(expr)
+    sources = {}  # variable -> expressions its value comes from (loops, SELECT INTO)
+    for m in CONTROL.finditer(masked):
+        var, src = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4)) if m.group(3) else (m.group(6), m.group(5))
+        sources.setdefault(var.lower(), []).append(src)
     d = _Dyn(lits, assigned, safe)
-    bad = []
+    grown = True
+    while grown:  # taint: variables whose value is built from a caller-controlled name
+        grown = False
+        for var, exprs in list(assigned.items()) + list(sources.items()):
+            if var not in names and any(not _is_constant(e, d, subquery=True) and any(re.search(rf'\b{re.escape(x)}\b', e, re.I)
+                                                                       for x in names) for e in exprs):
+                names.add(var)
+                grown = True
+    guards = {x for x in names if _guarded(x, masked, d)}
+    return masked, _Dyn(lits, assigned, safe | guards), names - guards
+
+
+DYNAMIC_CALL = re.compile(r'\b(?:query_to_xml(?:_and_xmlschema)?|query_to_xmlschema|table_to_xml(?:_and_xmlschema)?|'
+                          r'table_to_xmlschema)\s*\(', re.I)
+
+
+def _statements(masked):
+    """SQL text that is run dynamically: EXECUTE, and the query argument of query_to_xml() and friends."""
     for m in EXECUTE.finditer(masked):
-        stmt = re.split(r'\s+(?:into|using)\b', m.group(1), maxsplit=1, flags=re.I)[0]  # USING passes values safely
-        bad += _unsafe(stmt, d)
-    return list(dict.fromkeys(re.sub(r"'#(\d+)'", lambda x: short("'" + lits[int(x.group(1))] + "'", 30), b)
+        yield re.split(r'\s+(?:into|using)\b', m.group(1), maxsplit=1, flags=re.I)[0]  # USING passes values safely
+    for m in DYNAMIC_CALL.finditer(masked):
+        if (args := _call_args(masked[m.start():])) is None:
+            depth, k = 0, m.end() - 1
+            for k in range(m.end() - 1, len(masked)):
+                depth += masked[k] == '('
+                depth -= masked[k] == ')'
+                if depth == 0:
+                    break
+            args = _top_split(masked[m.end():k], ',')
+        if args and args[0]:
+            yield args[0]
+
+
+def dynamic_sql(body, args=''):
+    """Unquoted text spliced into dynamically run SQL (plpgsql EXECUTE, query_to_xml): the SQL-injection shapes."""
+    masked, d, _ = _parse(body, args)
+    bad = [b for stmt in _statements(masked) for b in _unsafe(stmt, d)]
+    return list(dict.fromkeys(re.sub(r"'#(\d+)'", lambda x: short("'" + d.lits[int(x.group(1))] + "'", 30), b)
                               for b in bad))
+
+
+REG_CAST = re.compile(r'::\s*regclass\b|\bas\s+regclass\b|\bto_regclass\s*\(', re.I)
+RELATION_AT = re.compile(r'\b(?:from|join|into|update|table|truncate|search_path\s+(?:to|=))\s+'
+                         r'(?:(?:"?\w+"?|\x00)\s*\.\s*)?$', re.I)
+NOT_RELATION = re.compile(r'\b(?:extract\s*\(\s*\w+|distinct|substring\s*\([^()]*|trim\s*\([^()]*|overlay\s*\([^()]*'
+                          r'|position\s*\([^()]*)\s+from\s+$', re.I)
+PLACEHOLDER = re.compile(r'%(?:(\d+)\$)?-?\d*([sIL%])')
+
+
+def _relation_at(prefix):
+    return RELATION_AT.search(prefix) and not NOT_RELATION.search(prefix)
+
+
+def caller_tables(body, args=''):
+    """Caller-controlled names that pick the relation dynamic SQL reads or writes, or the search_path, when no fixed
+    list guards them. Quoting (%I, quote_ident, ::regclass) stops injection, not that choice."""
+    masked, d, names = _parse(body, args)
+    hits = set()
+
+    def refs(expr):
+        return {x for x in names if re.search(rf'\b{re.escape(x)}\b', expr, re.I)}
+
+    def lit(part):
+        return d.lits[int(part[2:-1])] if re.fullmatch(r"'#\d+'", part.strip()) else None
+
+    def slot(e, prefix, stack):  # a value spliced into the SQL text at the end of prefix
+        bare = e.strip('() ').lower()
+        if _is_constant(e, d, subquery=True) or (bare in d.assigned and all(
+                _is_constant(x, d, subquery=True) for x in d.assigned[bare]) and bare not in names):
+            return prefix + '\x00'  # a fixed value: a literal, a CASE of literals, a registry lookup
+        if re.fullmatch(r'\w+', bare) and bare in d.assigned and bare not in stack:
+            for x in d.assigned[bare]:
+                walk(x, prefix, stack | {bare})
+        elif REG_CAST.search(e) or _relation_at(prefix):
+            hits.update(refs(e))
+        return prefix + '\x00'
+
+    def walk(expr, prefix, stack=frozenset()):
+        for part in _top_split(expr, '||'):
+            if (text := lit(part)) is not None:
+                prefix += text
+            elif SAFE_WRAP.match(part) and (cargs := _call_args(part)) is not None:
+                for a in cargs[1:] if part.lower().startswith('concat_ws') else cargs[:1] if \
+                        part.lower().startswith(('coalesce', 'nullif')) else cargs:
+                    prefix = walk(a, prefix, stack)
+            elif FORMAT_CALL.match(part) and (fargs := _call_args(part)) is not None and (fmt := lit(fargs[0])) is not None:
+                pos, at = 0, 0
+                for ph in PLACEHOLDER.finditer(fmt):
+                    prefix += fmt[at:ph.start()]
+                    at = ph.end()
+                    if ph.group(2) == '%':
+                        prefix += '%'
+                        continue
+                    pos = int(ph.group(1)) if ph.group(1) else pos + 1
+                    arg = fargs[pos] if pos < len(fargs) else ''
+                    prefix = prefix + "'v'" if ph.group(2) == 'L' else slot(arg, prefix, stack)
+                prefix += fmt[at:]
+            else:
+                prefix = slot(part, prefix, stack)
+        return prefix
+    for stmt in _statements(masked):
+        walk(stmt, '')
+    for m in re.finditer(r"\bset_config\s*\(\s*'#(\d+)'\s*,\s*((?:[^(),]|\([^()]*\))+)", masked, re.I):
+        if d.lits[int(m.group(1))].lower() == 'search_path':
+            hits.update(refs(m.group(2)))
+    return sorted(hits)
 
 
 def _spliced(bad):
@@ -747,6 +924,11 @@ OWN_ROW = re.compile(r"\bid\s*=\s*\(*\s*(?:select\s+)?auth\.uid\(\)|auth\.uid\(\
 SETS = re.compile(r'^(?:setof\b|table\b)|^jsonb?$|\[\]$|^record$', re.I)
 
 
+def helpers_all(ex, f):
+    """Functions f reaches through calls in exported bodies, f itself excluded."""
+    return [h for n in sorted(reachable(ex, [f.name]) - {f.name}) for h in ex.functions.get(n, [])]
+
+
 def object_findings(ex, tables, policy_calls):
     """Views and SECURITY DEFINER functions run with their owner's rights, so RLS does not apply to them."""
     out = []
@@ -799,7 +981,7 @@ def object_findings(ex, tables, policy_calls):
                                    'Never derive roles from user_metadata; set them server-side with the service role.'))
             if bad:
                 from_row = any(re.search(r'\b(?:new|old)\.', b, re.I) for b in bad)
-                out.append(Finding(('high' if f.definer else 'medium') if from_row else 'low', f'{f.name}()', '-', [],
+                out.append(Finding(('critical' if f.definer else 'medium') if from_row else 'low', f'{f.name}()', '-', [],
                                    f'SQL injection: trigger {f.sig} EXECUTEs SQL built from {_spliced(bad)}'
                                    + ("; the row values come from whoever writes the table, and the trigger runs "
                                       "with its owner's rights" if from_row and f.definer else
@@ -810,15 +992,30 @@ def object_findings(ex, tables, policy_calls):
         exposed = f.schema == 'public' and callers and f.kind == 'f'
         where = f'callable by {", ".join(sorted(callers))} as /rest/v1/rpc/{f.name}'
         helpers = [h for n in sorted(reachable(ex, [f.name]) - {f.name}) for h in ex.functions.get(n, []) if dyn[id(h)]]
+        picked = []
+        if exposed:
+            picked = (caller_tables(f.body, f.args) if f.definer else []) + [
+                p for h in helpers_all(ex, f) if f.definer or h.definer for p in caller_tables(h.body, h.args)]
+        table_fix = (f"Check the name against an allow-list before EXECUTE: if {picked[0]} not in ('...', '...') then "
+                     "raise exception 'unknown table'; end if; then format('%I'). Quoting alone (%I, ::regclass) still "
+                     'lets the caller pick auth.users.') if picked else ''
         if exposed and (bad or helpers):
             via = f'calls {helpers[0].sig}, which ' if not bad else ''
             owner = f.definer or (not bad and helpers[0].definer)
-            out.append(Finding('high' if owner else 'medium', f'{f.name}()', '-', [],
+            out.append(Finding('critical' if owner else 'medium', f'{f.name}()', '-', [],
                                f'SQL injection: {f.sig} is {where} and {via}EXECUTEs SQL built from '
                                f'{_spliced(bad or dyn[id(helpers[0])])}; '
                                + ("it runs with its owner's rights, so the injected SQL bypasses RLS"
-                                  if owner else "the injected SQL runs with the caller's rights"), SQLI_FIX))
+                                  if owner else "the injected SQL runs with the caller's rights"),
+                               table_fix if owner and table_fix else SQLI_FIX))
             continue
+        if picked:
+            p = picked[0]
+            out.append(Finding('high', f'{f.name}()', '-', [],
+                               f'caller chooses the table: {f.sig} is {where} and uses `{p}` as a table name in '
+                               "EXECUTE with its owner's rights. Quoting stops injection, not the choice: a caller can "
+                               'name auth.users, vault.decrypted_secrets or any table whose RLS they want to skip',
+                               table_fix + ' Or make the function SECURITY INVOKER.'))
         if bad:
             reached = entry.get(f.name)
             out.append(Finding('low', f'{f.name}()', '-', [],
