@@ -3,6 +3,7 @@ Every MISSED variant was proven exploitable in PGlite before it became a test; e
 the attack. Run: python -m unittest discover -s cli/tests"""
 import csv
 import io
+import re
 import sys
 import tempfile
 import unittest
@@ -203,7 +204,7 @@ class DatabaseRules(unittest.TestCase):
     def test_dynamic_sql_message(self):
         high = text(analyze('r4_dynamic_sql'), 'high')
         self.assertIn('SQL injection', high)
-        self.assertIn("format('%I')", ' '.join(f.hint for f in analyze('r4_dynamic_sql')))
+        self.assertIn("format('%I.%I')", ' '.join(f.hint for f in analyze('r4_dynamic_sql')))
 
     def test_secret_is_never_printed(self):
         findings = analyze('r4_secret_in_function')
@@ -228,8 +229,75 @@ class DatabaseRules(unittest.TestCase):
         self.assertIn('search_path', low)
 
     def test_old_exports_without_function_config_stay_quiet(self):
-        # exports made before the search_path column existed must not report every definer function
-        self.assertNotIn('search_path', text(analyze('r2_rpc_json'), 'low'))
+        # exports made before the SET-options suffix existed ('definer', no ';') must not report every definer function
+        old = re.sub(r'"(definer|invoker);[^"]*"', r'"\1"',
+                     (HERE / 'fixtures' / 'r4_definer_no_search_path.csv').read_text(encoding='utf-8'))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'old.csv'
+            path.write_text(old, encoding='utf-8')
+            findings = rlscheck.analyze(rlscheck.load_export(path), rlscheck.load_matrix(LAB_MATRIX))
+        self.assertNotIn('search_path', ' '.join(f.problem for f in findings))
+
+
+class RedTeamRound4(unittest.TestCase):
+    """Bypasses and false alarms found by attacking the round-4 rules (scratch PoCs, then these variants).
+    Tables the variants add are outside the lab matrix; that medium finding is an older rule, so it is left out."""
+    MISSES = {
+        'r5_comment_apostrophe': {('high', 'search_my_notes()', ())},     # apostrophe in a -- comment
+        'r5_if_else_assign': {('high', 'list_notes_sorted()', ())},       # unsafe branch assigned first
+        'r5_wrapper_helper': {('high', 'filter_my_notes()', ())},         # RPC -> private helper with EXECUTE
+        'r5_definer_trigger': {('high', 'count_tag()', ())},              # definer trigger splices NEW
+        'r5_signed_in_guard': {('critical', 'get_all_users()', ())},      # "auth.uid() is null" is not a filter
+        'r5_auth_identities': {('critical', 'get_linked_accounts()', ())},
+        'r5_secret_shapes': {('high', 'embed_request()', ()), ('high', 'resend_headers()', ()),
+                             ('high', 'verify_stripe()', ()), ('high', 'control_api_key()', ())},
+        'r5_policy_secret': {('high', 'ingest_events', ('insert',))},
+    }
+    SAFE = ['r5_safe_comment', 'r5_safe_const_var', 'r5_safe_incremental', 'r5_safe_int_params', 'r5_safe_me_view',
+            'r5_safe_misc', 'r5_safe_regclass', 'r5_safe_search_path', 'r5_safe_secret_lookalikes',
+            'r5_safe_wrapped_quote']
+
+    @staticmethod
+    def new_rules(findings):
+        return serious([f for f in findings if 'not in the access matrix' not in f.problem])
+
+    def test_misses_are_caught(self):
+        for name, expected in self.MISSES.items():
+            with self.subTest(name):
+                self.assertEqual(self.new_rules(analyze(name)), expected)
+
+    def test_lookalikes_stay_quiet(self):
+        for name in self.SAFE:
+            with self.subTest(name):
+                self.assertEqual(self.new_rules(analyze(name)), set())
+
+    def test_helper_points_to_its_rpc(self):
+        low = text(analyze('r5_wrapper_helper'), 'low')
+        self.assertIn('/rest/v1/rpc/filter_my_notes', low)
+
+    def test_dynamic_sql_edge_cases(self):
+        cases = {  # body -> spliced pieces expected (empty: safe)
+            "begin execute format('select %s', quote_literal(a) || p_b); end": 1,  # prefix match no longer passes
+            "begin execute 'x' || coalesce(quote_literal(p), 'NULL'); end": 0,
+            "begin execute format('select %s', p::regclass); end": 0,
+            "begin execute 'select ' || p; end": 1,
+            "declare q text := 'select ' || p; begin execute q; end": 1,  # DECLARE initializer is followed
+        }
+        for body, n in cases.items():
+            with self.subTest(body):
+                self.assertEqual(len(rlscheck.dynamic_sql(body, 'p text, a text, p_b text')), n)
+        self.assertEqual(rlscheck.dynamic_sql("begin execute 'limit ' || p; end", 'p integer'), [])
+
+    def test_more_key_formats(self):
+        for key in ('sk-' + 'proj-' + 'a1B2' * 6, 'whsec_' + 'q9Z' * 8, 're_' + 'Xy7' * 8,
+                    'SG.' + 'ab12' * 5 + '.' + 'cd34' * 5):
+            with self.subTest(key[:6]):
+                self.assertTrue([s for s in rlscheck.secrets_in(f"select '{key}'") if s[0] == 'high'], key[:6])
+        self.assertTrue(rlscheck.secrets_in("declare openai_key text := '" + 'a1B2' * 6 + "';"))
+        for quiet in ("auth_url => 'https://example.test/oauth2/v1/authorize'",
+                      "token_id := 'd7bed83c-44a0-4a4f-925f-efc384ea1e50';", "secret_name := 'resend_api_key_prod2';"):
+            with self.subTest(quiet):
+                self.assertFalse(rlscheck.secrets_in(quiet))
 
 
 class Hints(unittest.TestCase):
