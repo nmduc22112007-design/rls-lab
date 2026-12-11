@@ -40,7 +40,7 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "projects","projects: team members read","SELECT","{authenticated}","(EXISTS ( SELECT 1
    FROM team_members m
   WHERE ((m.team_id = projects.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)))))",,"PERMISSIVE"
-"public.get_my_org_id()","(function)","definer","{anon,authenticated}"," select org_id from public.profiles where id = auth.uid() ","uuid","f"
+"public.get_my_org_id()","(function)","definer;search_path=""""","{anon,authenticated}"," select org_id from public.profiles where id = auth.uid() ","uuid","f"
 "team_members","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(rls)","true",,,,

@@ -29,7 +29,7 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "projects","projects: team members read","SELECT","{authenticated}","(EXISTS ( SELECT 1
    FROM team_members m
   WHERE ((m.team_id = projects.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)))))",,"PERMISSIVE"
-"public.has_role(_user_id uuid, _role app_role)","(function)","definer","{anon,authenticated}"," select exists (select 1 from public.user_roles where user_id = _user_id and role = _role) ","boolean","f"
+"public.has_role(_user_id uuid, _role app_role)","(function)","definer;search_path=public","{anon,authenticated}"," select exists (select 1 from public.user_roles where user_id = _user_id and role = _role) ","boolean","f"
 "team_members","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(rls)","true",,,,

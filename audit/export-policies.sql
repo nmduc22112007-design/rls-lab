@@ -5,7 +5,7 @@
 --   "(grant ...)"    : table/sequence privileges of anon and authenticated
 --   "(default ...)"  : privileges future objects will get automatically
 --   "(function)" rows: user-written functions in non-system schemas (public ones are callable as
---                      /rest/v1/rpc/<name>). object = schema.name(args), detail = definer|invoker,
+--                      /rest/v1/rpc/<name>). object = schema.name(args), detail = definer|invoker;SET options,
 --                      roles = API roles allowed to execute, using_expr = source, check_expr = return type,
 --                      permissive = kind (f function, p procedure)
 --   "(view)" rows    : views and materialized views in public; detail = invoker|definer|materialized,
@@ -42,7 +42,8 @@ where d.defaclnamespace = 'public'::regnamespace
 group by d.defaclobjtype, a.grantee
 union all
 select n.nspname::text || '.' || p.proname::text || '(' || pg_get_function_identity_arguments(p.oid) || ')', '(function)',
-       case when p.prosecdef then 'definer' else 'invoker' end,
+       -- after ';': the function's SET options (search_path=...), empty when it has none
+       case when p.prosecdef then 'definer' else 'invoker' end || ';' || coalesce(array_to_string(p.proconfig, ' '), ''),
        '{' || concat_ws(',', case when has_function_privilege('anon', p.oid, 'execute') then 'anon' end,
                              case when has_function_privilege('authenticated', p.oid, 'execute') then 'authenticated' end) || '}',
        p.prosrc, coalesce(pg_get_function_result(p.oid), ''), p.prokind::text
