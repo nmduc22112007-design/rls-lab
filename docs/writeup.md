@@ -135,7 +135,7 @@ update = "owner"
 delete = "owner"
 ```
 
-```
+```shell
 python cli/rlscheck.py export.csv matrix.toml --fail-on high
 ```
 
