@@ -55,7 +55,7 @@ The bugs chain: with BUG-3 an outsider joins any team, and with BUG-2 they then 
 
 The lab was also checked against a real, empty Supabase project (Postgres 17.12), not only against PGlite. Details are in [audit/report.md](audit/report.md).
 
-- **Same export.** The policy and grant export of the real project matched the PGlite fixtures row for row (only CSV quoting differed), both before and after the fix. Those exports are kept in `cli/tests/real/` with their own regression test.
+- **Same export.** Before the fix, the policy and grant export of the real project matched the PGlite fixtures row for row (only CSV quoting differed). After the fix the only difference is sequence `USAGE` for anon and authenticated: the real run used an older revoke-all line, and the current `fix.sql` keeps `USAGE` so `serial` inserts still work. The CLI gives the same findings on both. Those exports are kept in `cli/tests/real/` with their own regression test; they predate the column, CHECK, column-grant, trigger and argument-default rows the export now adds.
 - **Same exploits over REST.** All six exploits worked through the real REST API, and all six were blocked after `fix.sql` while normal access kept working. The script is `test/rest/exploit-rest.mjs`; it uses anonymous sign-ins as test users, so no passwords are involved.
 - **RLS fails silently.** A blocked read or delete returns `200` with 0 rows, not an error. Only an insert that breaks `with check` returns `403`. A broken policy never shows up in logs, so check row counts.
 
@@ -80,7 +80,7 @@ cli/tests/                                            CLI tests, red-team varian
 
 | File | Purpose |
 |---|---|
-| `export-policies.sql` | Read-only query: policies, RLS state, grants, views, user functions |
+| `export-policies.sql` | Read-only query: policies, RLS state, grants (table and column), views, user functions, column types, CHECK constraints, triggers |
 | `access-matrix.md` | The intended access, used as the reference |
 | `access-matrix.toml` | The same matrix in a form the CLI reads |
 | `fix.sql` / `rollback.sql` | Fixes the 6 bugs plus 2 hardening items / restores the exact previous state |
@@ -90,7 +90,7 @@ cli/tests/                                            CLI tests, red-team varian
 
 A read-only tool. It never connects to a database: it compares an export file with an access matrix and reports what deviates.
 
-1. The project owner runs `audit/export-policies.sql` in the Supabase SQL Editor and saves the result as CSV. The file holds policy definitions, grants, view definitions and the source of user functions. It holds no table rows.
+1. The project owner runs `audit/export-policies.sql` in the Supabase SQL Editor and saves the result as CSV. The file holds policy definitions, grants, view definitions, the source of user functions and their argument defaults, column types (enum labels included), CHECK constraints, column grants and trigger definitions. It holds no table rows. Exports made with an older copy of the query still load; without the column, CHECK, column-grant and trigger rows the CLI cannot see those locks and reports as it did before (an enum-limited lookup table stays high, a column grant is not counted).
 2. Write an access matrix in TOML, following `audit/access-matrix.toml`. For each table and command, the value is one of `owner`, `team`, `team:<role>`, `admin`, `anyone`, `authenticated`, `none`, `custom`, or a list such as `["owner", "admin"]`.
 3. Run:
 
@@ -105,29 +105,29 @@ Severities: `critical`, `high`, `medium`, `low`, `review` (the CLI cannot decide
 What it checks:
 
 - tables with RLS off, partitioned parents included: high if `anon`/`authenticated` hold grants, low if not;
-- admin checks that read `user_metadata`, even several function calls deep; triggers or RPCs that write `app_metadata`;
+- admin checks that read `user_metadata`, even several function calls deep or inside a restrictive policy; triggers or RPCs that write `app_metadata`;
 - policies that do not bind the row's own owner column, and membership checks not tied to the row's team or to the caller's own role;
 - every top-level `OR` branch, `OR` inside a membership sub-select, `CASE ... THEN true`;
-- policies without `TO` (they also apply to anon), policies allowing a command the matrix marks `none`;
-- members who can rewrite their own membership row (role, team); tables that decide admin access but that users can write;
+- policies without `TO` (they also apply to anon), "signed in" checks the anon key also passes (`auth.jwt() is not null`, `auth.role() is not null`), policies allowing a command the matrix marks `none`;
+- members who can rewrite their own membership row (role, team), through a table grant or a column grant such as `grant update (muted, role)`; a `BEFORE UPDATE` row trigger that rejects or resets the change (`new.role is distinct from old.role ... raise exception`, `new.role := old.role`) turns this into `review`; tables that decide admin access but that users can write, column grants included;
 - views without `security_invoker`, materialized views, invoker views calling `SECURITY DEFINER` functions, `SECURITY DEFINER` RPCs with no caller check;
 - privileges RLS never filters (TRUNCATE, TRIGGER, REFERENCES, MAINTAIN), sequence grants, default privileges;
 - SQL injection in plpgsql: `EXECUTE` of text built with `||` or `format('%s')` from parameters, followed through variables, branches and private helpers called by an RPC, and `query_to_xml()` (critical if the function or helper is `SECURITY DEFINER`); `%I`, `%L`, `quote_*`, `USING`, `::regclass`, numeric/uuid parameters and values checked against a fixed list count as safe;
 - `SECURITY DEFINER` RPCs that let the caller pick the table (`%I`, `quote_ident`, `::regclass`, `set_config('search_path')`) without a fixed allow-list (high): quoting stops injection, not a caller naming `auth.users`;
 - views and RPCs that read `auth.users` or other auth tables (`identities`, `sessions`, `refresh_tokens`, ...) or `vault.decrypted_secrets` with owner rights; a "signed in?" check does not count as a filter;
-- hard-coded secrets in function source, view definitions and policies (service_role JWT, Supabase/Stripe/OpenAI/AWS/GitHub/... keys, `*_key`/`*_secret` literals, shared secrets compared with request headers), reported by prefix and length only; the anon key and publishable keys are not flagged;
-- an allow-list or table name read from a table that API roles can write: by policy, with RLS off, through a view, or through a `SECURITY DEFINER` RPC that inserts into it (high; low if only app_metadata admins can write it);
+- hard-coded secrets in function source, argument defaults, view definitions and policies (service_role JWT, Supabase/Stripe/OpenAI/AWS/GitHub/... keys, `*_key`/`*_secret` literals, keys passed to `pgp_sym_*` or `hmac()`, webhook URLs and bearer tokens inside larger strings, shared secrets compared with request headers), comments included, reported by prefix and length only; the anon key and publishable keys are not flagged;
+- an allow-list or table name read from a table that API roles can write: by policy, with RLS off, through a view, through a column grant, or through a `SECURITY DEFINER` RPC that inserts into it (high; low if only app_metadata admins can write it); not reported when an enum or a CHECK (`col in ('a', 'b')`) limits the column to tables the matrix lets those callers read anyway;
 - `SECURITY DEFINER` functions without a fixed `search_path`, or with one that lacks a trailing `pg_temp` while the function or its helpers name tables without a schema (in their SQL or in the literal text they `EXECUTE`), and invoker helpers reached from a policy that do the same (low: shadowing them with a temporary table needs a direct SQL session).
 
-**How it was tested.** Five red-team rounds of two AI agents each attacked the CLI itself. Every case was executed on PGlite, either as a working exploit the CLI missed or as a safe policy it flagged wrongly. Each case became a variant in `cli/tests/variants/` (SQL applied on top of the fixed lab, with its own matrix when needed). The tests require each vulnerable variant to produce exactly the expected findings at medium and above, and each safe variant to produce nothing at medium or above. Regenerate the CSV fixtures with `npm run fixtures`.
+**How it was tested.** Six red-team rounds of AI agents attacked the CLI itself: two agents per round for the first five, then seven agents split by area, with a second agent re-running each of their cases. Every case was executed on PGlite, either as a working exploit the CLI missed or as a safe policy it flagged wrongly. Each case became a variant in `cli/tests/variants/` (159 so far: SQL applied on top of the fixed lab, with its own matrix when needed). The tests pin the severity, table and commands of every finding at medium and above for every vulnerable variant, and require every safe variant (first line `-- SAFE`) to produce nothing at medium or above; a new variant without an expected set fails the suite. Regenerate the CSV fixtures with `npm run fixtures`.
 
 **Limits.**
 
 - It reads policy text with heuristics and does not execute function logic. Helper functions are only scanned for known-dangerous patterns (`user_metadata`, writes to `app_metadata`, reads of user-writable tables); everything else becomes a `review` line.
-- The export has no column types or column grants, so a column locked by a column grant or a trigger can still be reported.
-- Out of scope: schemas other than `public` (including Storage policies), Edge Functions, client code.
-- SQL-injection and secret checks are pattern matches on source text, not a data-flow analysis: a value that reaches `EXECUTE` through a table, a dynamic function name or an unusual helper can be missed, an allow-list is recognised only in common shapes (`not in (...)`, `<> all(...)`, `case ... else raise`, an anchored regex, a lookup table), a column-type limit (enum, CHECK) on a writable lookup table is not visible in the export, a table name spliced into `EXECUTE` text with `%I` or `||` is not checked for `pg_temp`, and an unknown key format is only found when its variable name says key/secret/token. Re-exports made before the `definer;<SET options>` column format skip the `search_path` check.
-- Verified on Postgres 17 only. Older projects on Postgres 15 may deparse policies differently.
+- A column lock in trigger code is recognised only in the `new.c is distinct from old.c ... raise exception` and `new.c := old.c` shapes, in a `BEFORE UPDATE ... FOR EACH ROW` trigger without `WHEN` (with `UPDATE OF`, only for the columns listed), and then reported as `review`. A trigger that checks something else, such as the caller, still needs a person to read it.
+- Out of scope: tables, policies and views outside `public` (including Storage policies on `storage.objects`), Edge Functions, client code. Functions are scanned in every user schema (`private` and the like), but not in platform schemas such as `auth`, `storage` or `extensions`.
+- SQL-injection and secret checks are pattern matches on source text, not a data-flow analysis. SQL text read from a table with `select ... into` and then executed is followed, and a table name read from a table is judged by whether API roles can write that table; a value that reaches `EXECUTE` through a dynamic function name or an unusual helper can be missed. An allow-list is recognised only in common shapes (`not in (...)`, `<> all(...)`, `case ... else raise`, an anchored regex, a lookup table). A table name in `EXECUTE` text is checked for `pg_temp` only when it is a constant (a literal, `quote_ident('x')`, a fixed list). A value the caller cannot shape into SQL but that is not a parameter of a number or uuid type, such as a uuid column read into a record or an enum parameter, is still reported as injection when spliced with `||` or `%s`. An unknown key format is only found when its variable or JSON key name says key/secret/token, it is a `?token=` URL parameter, it is the key argument of `pgp_sym_*`/`hmac()`, or it follows `Bearer`; values shaped like cache keys (`a:b:c`), UPPER_SNAKE names or Stripe object ids (`cus_...`) are skipped unless the name says secret/password/token. Re-exports made before the `definer;<SET options>` column format skip the `search_path` check.
+- Verified on Postgres 17 only (PGlite and the real project). Older projects on Postgres 15 may deparse policies differently; a real Postgres 15 export in `cli/tests/real/` would be the only valid test of that.
 - No live probing. `rlscheck` does not call a project's API with the anon key; a probe like that sends requests to someone's running app, so it was left out on purpose.
 
 ## License

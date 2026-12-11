@@ -1,4 +1,5 @@
 -- SAFE (red-team round 5): guards and column-only identifiers that must stay quiet.
+-- h_insert_col binds author_id to auth.uid() and events has RLS on, so nothing else in the file is reported either.
 create function public.h_any(p_table text) returns bigint language plpgsql stable security definer set search_path = '' as $$
 declare n bigint; allowed constant text[] := array['posts', 'teams'];
 begin
@@ -23,7 +24,7 @@ begin
 end $$;
 create function public.h_insert_col(p_col text, p_val text) returns void language plpgsql security definer set search_path = '' as $$
 begin
-  execute format('insert into public.posts (title, body, %I) values (''t'', ''b'', $1)', p_col) using p_val;
+  execute format('insert into public.posts (author_id, title, body, %I) values (auth.uid(), ''t'', ''b'', $1)', p_col) using p_val;
 end $$;
 create function public.h_select_into(p_col text) returns text language plpgsql stable security definer set search_path = '' as $$
 declare r text;
@@ -31,6 +32,7 @@ begin
   execute format('select %I::text from public.posts where author_id = auth.uid() limit 1', p_col) into r; return r;
 end $$;
 create table public.events (id bigint generated always as identity, at timestamptz not null, primary key (id, at)) partition by range (at);
+alter table public.events enable row level security;
 create function public.ensure_partition(p_at timestamptz) returns void language plpgsql security definer set search_path = '' as $$
 declare v_name text := 'events_' || to_char(p_at, 'YYYY_MM');
 begin

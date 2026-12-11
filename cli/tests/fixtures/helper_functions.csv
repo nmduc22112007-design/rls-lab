@@ -5,14 +5,24 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "(default f)","(grant authenticated)","EXECUTE",,,,
 "(default r)","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "(default r)","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(column)","key",,"text",,
+"admin_settings","(column)","value",,"text",,
 "admin_settings","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "admin_settings","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "admin_settings","(rls)","true",,,,
 "admin_settings","admin_settings: admins only","ALL","{authenticated}","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","PERMISSIVE"
+"notes","(column)","body",,"text",,
+"notes","(column)","created_at",,"timestamp with time zone",,
+"notes","(column)","id",,"uuid",,
+"notes","(column)","owner_id",,"uuid",,
 "notes","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "notes","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "notes","(rls)","true",,,,
 "notes","notes: owner only","ALL","{authenticated}","(owner_id = ( SELECT auth.uid() AS uid))","(owner_id = ( SELECT auth.uid() AS uid))","PERMISSIVE"
+"posts","(column)","author_id",,"uuid",,
+"posts","(column)","body",,"text",,
+"posts","(column)","id",,"uuid",,
+"posts","(column)","title",,"text",,
 "posts","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "posts","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "posts","(rls)","true",,,,
@@ -20,21 +30,34 @@ object,kind,detail,roles,using_expr,check_expr,permissive
 "posts","posts: author insert","INSERT","{authenticated}",,"(author_id = auth.uid())","PERMISSIVE"
 "posts","posts: author update","UPDATE","{authenticated}","(author_id = auth.uid())","(author_id = auth.uid())","PERMISSIVE"
 "posts","posts: public read","SELECT","{anon,authenticated}","true",,"PERMISSIVE"
+"projects","(column)","id",,"uuid",,
+"projects","(column)","name",,"text",,
+"projects","(column)","secret_roadmap",,"text",,
+"projects","(column)","team_id",,"uuid",,
 "projects","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "projects","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "projects","(rls)","true",,,,
 "projects","projects: team members read","SELECT","{authenticated}","is_member_of(team_id)",,"PERMISSIVE"
 "public.is_member_of(_team_id uuid)","(function)","definer;search_path=""""","{anon,authenticated}"," select exists (select 1 from public.team_members where team_id = _team_id and user_id = (select auth.uid())) ","boolean","f"
 "public.is_owner_of(_team_id uuid)","(function)","definer;search_path=""""","{anon,authenticated}"," select exists (select 1 from public.team_members where team_id = _team_id and user_id = (select auth.uid()) and role = 'owner') ","boolean","f"
+"team_members","(check)","team_members_role_check",,"CHECK ((role = ANY (ARRAY['member'::text, 'owner'::text])))",,
+"team_members","(column)","role",,"text",,
+"team_members","(column)","team_id",,"uuid",,
+"team_members","(column)","user_id",,"uuid",,
 "team_members","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "team_members","(rls)","true",,,,
 "team_members","team_members: owners add members","INSERT","{authenticated}",,"((role = 'member'::text) AND is_owner_of(team_id))","PERMISSIVE"
 "team_members","team_members: read own memberships","SELECT","{authenticated}","(user_id = auth.uid())",,"PERMISSIVE"
+"teams","(column)","id",,"uuid",,
+"teams","(column)","name",,"text",,
 "teams","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "teams","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "teams","(rls)","true",,,,
 "teams","teams: members read","SELECT","{authenticated}","is_member_of(id)",,"PERMISSIVE"
+"waitlist","(column)","created_at",,"timestamp with time zone",,
+"waitlist","(column)","email",,"text",,
+"waitlist","(column)","id",,"bigint",,
 "waitlist","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "waitlist","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
 "waitlist","(rls)","true",,,,

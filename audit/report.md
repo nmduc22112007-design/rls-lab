@@ -111,13 +111,13 @@ Các điểm dưới đây đều do red-team tìm ra, đã chạy thử thật.
 
 ## Đối chiếu tự động bằng `rlscheck`
 
-Bước 3 ở trên giờ chạy được bằng [cli/rlscheck.py](../cli/rlscheck.py), trên file export và [access-matrix.toml](access-matrix.toml). Trên export của schema gốc, CLI ra đúng 6 lỗi như audit thủ công. Trên export sau `fix.sql`, nó không còn gì từ mức medium trở lên. Hai vòng red-team (4 agent, mỗi case đều chạy thật) đã thêm 31 biến thể vào `cli/tests/variants/`, gồm cả case báo sót lẫn case báo nhầm. CLI chỉ đọc text policy nên không thay được bước 3 làm tay: nó giúp không bỏ sót các mẫu lỗi phổ biến.
+Bước 3 ở trên giờ chạy được bằng [cli/rlscheck.py](../cli/rlscheck.py), trên file export và [access-matrix.toml](access-matrix.toml). Trên export của schema gốc, CLI ra đúng 6 lỗi như audit thủ công. Trên export sau `fix.sql`, nó không còn gì từ mức medium trở lên. Sáu vòng red-team bằng AI agent (mỗi case đều chạy thật) đã thêm 159 biến thể vào `cli/tests/variants/`, gồm cả case báo sót lẫn case báo nhầm. Test ghim đúng tập phát hiện từ mức medium trở lên của từng biến thể lỗi, và bắt từng biến thể an toàn không có gì từ mức medium trở lên. CLI chỉ đọc text policy nên không thay được bước 3 làm tay: nó giúp không bỏ sót các mẫu lỗi phổ biến.
 
 ## Đối chiếu trên Supabase thật (2026-12-10)
 
 Project Free mới, trống (`Postgres 17.12`). Lúc tạo project tôi **bật** "Grant API access to new tables automatically" để có grant giống lab, và **tắt** "Enable RLS on new tables automatically". Chạy migration của lab trong SQL Editor, export, chạy `fix.sql`, export lần nữa. Không seed dữ liệu.
 
-- **Export trùng từng dòng với PGlite**, cả trước lẫn sau khi sửa: cùng text deparse của policy, cùng grant. `rlscheck` ra đúng 1 Critical, 5 High (exit 1) trước khi sửa, và không còn gì từ medium trở lên (exit 0) sau khi sửa. Hai file export nằm trong `cli/tests/real/` và có test hồi quy riêng.
+- **Export trùng từng dòng với PGlite** trước khi sửa: cùng text deparse của policy, cùng grant. Sau khi sửa chỉ lệch 4 dòng quyền `USAGE` trên sequence (`waitlist_id_seq` và default privileges, cho anon và authenticated): lần chạy thật dùng dòng revoke-all cũ, còn `fix.sql` hiện tại giữ `USAGE` để insert vào cột `serial` vẫn chạy. `rlscheck` ra đúng 1 Critical, 5 High (exit 1) trước khi sửa, và không còn gì từ medium trở lên (exit 0) sau khi sửa. Hai file export nằm trong `cli/tests/real/` và có test hồi quy riêng.
 - **Default privileges có hai chủ:** `postgres` và `supabase_admin`. `alter default privileges` trong `fix.sql` chỉ sửa được phần của `postgres`, và đó cũng là phần áp cho bảng mà user tạo (SQL Editor và migration chạy dưới `postgres`). Phần của `supabase_admin` chỉ áp cho object do nền tảng tạo. Export giờ bỏ qua phần này, vì user không sửa được và nó cũng không đụng tới bảng của họ.
 - **Mặc định khi tạo project mới đã khác:** "Grant API access to new tables automatically" giờ tắt sẵn. Trên những project như vậy, một bảng tắt RLS mà không có grant thì API chưa chạm tới được. `rlscheck` giờ đọc grant thật: có grant thì báo High, không có thì báo Low.
 - SQL Editor tự hiện cảnh báo khi tạo bảng không có RLS ("Run and enable RLS"). Như vậy Supabase đã chặn được BUG-6 ở bước tạo bảng, trừ khi người dùng bấm bỏ qua. Năm lỗi còn lại không có cảnh báo nào.
@@ -151,11 +151,11 @@ Chi tiết đáng ghi: sau khi sửa, PostgREST trả `200` với 0 dòng chứ 
 ## Kết quả kiểm lại
 
 ```
-npm test  →  50 test Node + 25 test Python, tất cả pass
+npm test  →  178 test Node + 109 test Python, tất cả pass
   9 test exploits (lỗ hổng tồn tại trên schema gốc)
   6 test fix (exploit bị chặn, quyền hợp lệ còn nguyên)
   1 test hardening (TRUNCATE / sequence bị từ chối, đăng ký vẫn chạy)
   1 test rollback (fix + rollback == trạng thái gốc, gồm cả grant)
-  33 test fixture (CSV của CLI khớp với SQL sinh ra nó)
-  25 test CLI (lab trước/sau sửa, 31 biến thể red-team, export Supabase thật, hint, input sai)
+  161 test fixture (CSV của CLI khớp với SQL sinh ra nó: lab trước/sau sửa và 159 biến thể)
+  109 test CLI (lab trước/sau sửa, 159 biến thể red-team, export Supabase thật, hint, input sai)
 ```
