@@ -184,7 +184,7 @@ class DatabaseRules(unittest.TestCase):
     Exploits proven in PGlite: search_notes() leaked alice's notes to mallory; anon read every email through
     user_directory and resolved emails to ids through find_user()."""
     EXPECTED = {
-        'r4_dynamic_sql': {('high', 'search_notes()', ()), ('medium', 'count_rows()', ())},
+        'r4_dynamic_sql': {('critical', 'search_notes()', ()), ('medium', 'count_rows()', ())},
         'r4_auth_users': {('critical', 'user_directory', ('select',)), ('high', 'find_user()', ())},
         'r4_secret_in_function': {('high', 'admin_headers()', ()), ('medium', 'mail_config()', ())},
         'r4_definer_no_search_path': set(),  # low only
@@ -202,7 +202,7 @@ class DatabaseRules(unittest.TestCase):
                 self.assertEqual(serious(analyze(name)), set())
 
     def test_dynamic_sql_message(self):
-        high = text(analyze('r4_dynamic_sql'), 'high')
+        high = text(analyze('r4_dynamic_sql'), 'critical')
         self.assertIn('SQL injection', high)
         self.assertIn("format('%I.%I')", ' '.join(f.hint for f in analyze('r4_dynamic_sql')))
 
@@ -243,10 +243,10 @@ class RedTeamRound4(unittest.TestCase):
     """Bypasses and false alarms found by attacking the round-4 rules (scratch PoCs, then these variants).
     Tables the variants add are outside the lab matrix; that medium finding is an older rule, so it is left out."""
     MISSES = {
-        'r5_comment_apostrophe': {('high', 'search_my_notes()', ())},     # apostrophe in a -- comment
-        'r5_if_else_assign': {('high', 'list_notes_sorted()', ())},       # unsafe branch assigned first
-        'r5_wrapper_helper': {('high', 'filter_my_notes()', ())},         # RPC -> private helper with EXECUTE
-        'r5_definer_trigger': {('high', 'count_tag()', ())},              # definer trigger splices NEW
+        'r5_comment_apostrophe': {('critical', 'search_my_notes()', ())},     # apostrophe in a -- comment
+        'r5_if_else_assign': {('critical', 'list_notes_sorted()', ())},       # unsafe branch assigned first
+        'r5_wrapper_helper': {('critical', 'filter_my_notes()', ())},         # RPC -> private helper with EXECUTE
+        'r5_definer_trigger': {('critical', 'count_tag()', ())},              # definer trigger splices NEW
         'r5_signed_in_guard': {('critical', 'get_all_users()', ())},      # "auth.uid() is null" is not a filter
         'r5_auth_identities': {('critical', 'get_linked_accounts()', ())},
         'r5_secret_shapes': {('high', 'embed_request()', ()), ('high', 'resend_headers()', ()),
@@ -391,3 +391,70 @@ class Expressions(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CallerChosenTable(unittest.TestCase):
+    """Quoting a table name stops injection, not the choice of table. PoC in PGlite: mallory cannot select
+    auth.users, but table_rows('auth.users') counted 4 rows, export_table('auth', 'users') returned 4 emails,
+    and first_row('admin_settings') read the admin-only table past its RLS."""
+
+    def test_definer_rpcs_that_take_a_table_name(self):
+        self.assertEqual(serious(analyze('r6_caller_table')),
+                         {('high', 'table_rows()', ()), ('high', 'export_table()', ()), ('high', 'first_row()', ())})
+
+    def test_allow_list_column_and_invoker_stay_quiet(self):
+        self.assertEqual(serious(analyze('r6_safe_caller_table')), set())
+
+    def test_message_names_the_parameter_and_the_fix(self):
+        high = text(analyze('r6_caller_table'), 'high')
+        self.assertIn('p_table', high)
+        self.assertIn('auth.users', high)
+        self.assertIn('allow-list', ' '.join(f.hint for f in analyze('r6_caller_table')))
+
+    def test_injection_with_owner_rights_is_critical(self):
+        self.assertIn("owner's rights", text(analyze('r4_dynamic_sql'), 'critical'))
+
+
+class CallerChosenTableRedTeam(unittest.TestCase):
+    """Round 5: two agents attacked the caller-chosen-table rule; every case was run in PGlite."""
+    MISSES = {
+        'r7_sql_in_variable': {'count_rows()', 'peek_table()'},        # query built in a variable first
+        'r7_empty_check': {'table_export()'},                          # p = '' is validation, not a list
+        'r7_blocklist': {'table_dump()'},                              # deny-list (in (...) then raise)
+        'r7_any_guard': {'public_table_rows()'},                       # "list" read from pg_tables
+        'r7_case_sort': {'latest_rows()'},                             # case p when ... picks a page size
+        'r7_schema_guarded_only': {'read_table()'},                    # schema checked, table free
+        'r7_positional': {'read_table_pos()'},                         # %1$I.%2$I
+        'r7_array_loop': {'table_counts()', 'rows_of()'},              # foreach / for r in select
+        'r7_select_into': {'table_head()'},
+        'r7_two_hop': {'table_sample()'},
+        'r7_concat_shapes': {'list_rows()', 'list_rows2()'},           # concat(), format('%I') after FROM
+        'r7_tenant_search_path': {'tenant_users()', 'tenant_users2()'},
+        'r7_query_to_xml': {'row_count()', 'table_xml()'},             # dynamic SQL without EXECUTE
+        'r7_partition_name': {'h_partition_name()'},
+        'r7_caught_shapes': {'h_json()', 'h_pos()', 'h_init()', 'h_ns()', 'h_del()', 'h_trunc()', 'private_count()',
+                             'h_wrap()', 'h_over()'},
+    }
+    SAFE = ['r7_safe_case_map', 'r7_safe_enum', 'r7_safe_extract', 'r7_safe_held', 'r7_safe_lookup',
+            'r7_safe_regex_partition', 'r7_safe_sortdir']
+
+    @staticmethod
+    def picked(findings):
+        return {f.table for f in findings if f.problem.startswith(('caller chooses', 'SQL injection'))
+                and rlscheck.SEVERITIES.index(f.severity) <= rlscheck.SEVERITIES.index('medium')}
+
+    def test_misses_are_caught(self):
+        for name, expected in self.MISSES.items():
+            with self.subTest(name):
+                self.assertEqual(self.picked(analyze(name)), expected)
+
+    def test_guards_and_columns_stay_quiet(self):
+        for name in self.SAFE:
+            with self.subTest(name):
+                self.assertEqual(self.picked(analyze(name)), set())
+
+    def test_table_slot_injection_hint_asks_for_an_allow_list(self):
+        (f,) = [f for f in analyze('r7_table_injection') if f.problem.startswith('SQL injection')]
+        self.assertEqual(f.severity, 'critical')
+        self.assertIn('allow-list', f.hint)
+        self.assertNotIn('%s only with p::regclass', f.hint)

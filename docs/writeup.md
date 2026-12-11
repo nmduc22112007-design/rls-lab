@@ -1,4 +1,4 @@
-# Six Supabase RLS bugs, one checker, and three rounds of attacking my own tool
+# Six Supabase RLS bugs, one checker, and four rounds of attacking my own tool
 
 *A before/after audit of a deliberately vulnerable Supabase schema: the exploits, the fixes, a static checker for the same mistakes, and what changed when I ran it all on a real project.*
 
@@ -143,7 +143,7 @@ It prints a Markdown report and exits `1` when it finds something at or above th
 
 ### Beyond policies: the code around them
 
-Policies are not the only way data leaves a Supabase database. Postgres functions in `public` are API endpoints too (`/rest/v1/rpc/<name>`), views can read tables the caller cannot, and function source is visible to every database role. So `rlscheck` also reads the function source and view definitions in the export, with four more rules.
+Policies are not the only way data leaves a Supabase database. Postgres functions in `public` are API endpoints too (`/rest/v1/rpc/<name>`), views can read tables the caller cannot, and function source is visible to every database role. So `rlscheck` also reads the function source and view definitions in the export, with five more rules.
 
 **SQL injection in plpgsql.** This RPC looks safe, because it filters by `auth.uid()`:
 
@@ -156,9 +156,23 @@ begin
 end $$;
 ```
 
-The search term is pasted into the query text. A term like `%' or true or body like '` closes the string and adds `or true`, so the filter no longer applies. The function is `SECURITY DEFINER`: it runs with its owner's rights, not the caller's, so RLS does not stop it either. In a test variant on top of the lab, mallory read two notes that were not hers this way. `rlscheck` follows what reaches `EXECUTE`: text joined with `||`, `format()` with `%s`, variables assigned in branches, and private helpers that an RPC calls. It rates the case High when the function or the helper runs with owner rights, and Medium when it runs as the caller, because then RLS still limits what the injected SQL can read. High is the floor, not the ceiling: SQL injected as the owner, usually `postgres`, can also read `auth.users` and Vault, so treat it as Critical.
+The search term is pasted into the query text. A term like `%' or true or body like '` closes the string and adds `or true`, so the filter no longer applies. The function is `SECURITY DEFINER`: it runs with its owner's rights, not the caller's, so RLS does not stop it either. In a test variant on top of the lab, mallory read two notes that were not hers this way. `rlscheck` follows what reaches `EXECUTE`: text joined with `||`, `format()` with `%s`, variables assigned in branches, and private helpers that an RPC calls. It rates the case Critical when the function or the helper runs with owner rights, because SQL injected as the owner, usually `postgres`, can read `auth.users` and Vault too. It rates it Medium when the function runs as the caller, because then RLS still limits what the injected SQL can read.
 
-It treats these as safe: `format('%I')` and `format('%L')`, `quote_ident()` and `quote_literal()`, `EXECUTE ... USING`, a `::regclass` cast, and parameters typed as numbers or `uuid`. Safe from injection is not safe from misuse, though. A quoted table name still lets the caller choose the table, so a `SECURITY DEFINER` function that takes one needs an allow-list. The checker does not look for one.
+It treats these as safe: `format('%I')` and `format('%L')`, `quote_ident()` and `quote_literal()`, `EXECUTE ... USING`, a `::regclass` cast, parameters typed as numbers or `uuid`, and values checked against a fixed list first.
+
+**The caller picks the table.** Safe from injection is not safe from misuse. This RPC quotes the name, so nothing can be injected:
+
+```sql
+create function public.table_rows(p_table text) returns bigint
+language plpgsql stable security definer set search_path = '' as $$
+declare n bigint;
+begin
+  execute format('select count(*) from %s', p_table::regclass) into n;
+  return n;
+end $$;
+```
+
+But the caller still chooses which table it reads, with the owner's rights. In a test variant, mallory could not select from `auth.users` directly (permission denied), yet `table_rows('auth.users')` returned 4, a sibling function returned all four emails, and another read the admin-only `admin_settings` past its RLS. `rlscheck` rates this High when a `SECURITY DEFINER` RPC puts a parameter in a table position (`from %I`, `quote_ident()`, `::regclass`, or `set_config('search_path', ...)`) and does not first check it against a fixed list: `if p_table not in ('posts', 'teams') then raise exception ...`. The fix hint for an injection in a table position asks for that list too, because `::regclass` alone leaves this hole open.
 
 **`auth.users` exposed through the API.** A view over `auth.users` without `security_invoker` hands every account's email to whoever can select from it; in a test variant, anon read all four test accounts. A `SECURITY DEFINER` function that looks up `auth.users` by email turns the API into an account-enumeration service. The rule covers the other auth tables (`identities`, `sessions`, `refresh_tokens`, ...) and `vault.decrypted_secrets` too. A view that returns only the caller's own row (`where id = auth.uid()`) is rated Low.
 
@@ -199,7 +213,7 @@ This round also found fix hints that broke things when applied:
 - revoking all sequence privileges breaks `serial` inserts;
 - the suggested membership sub-select hit infinite recursion in its own table's policy.
 
-**Round 3** attacked the four function rules. The miss-hunting agent returned 9 cases, and I fixed 8:
+**Round 3** attacked the first four function rules. The miss-hunting agent returned 9 cases, and I fixed 8:
 
 - an apostrophe in a `--` comment (`the caller's notes`) made the checker misread where string literals start and end, so the injectable `EXECUTE` below it was missed;
 - an `if`/`else` that assigns the query variable twice, where only the last, safe assignment was checked;
@@ -216,9 +230,18 @@ The noise-hunting agent returned 8 cases, all fixed. The checker flagged safe co
 
 Fixing the `coalesce` case exposed a miss with the same cause: the checker accepted `quote_literal(a) || p` as safe because it only looked at how the expression started.
 
-Every case became a regression test except two: Storage policies (out of scope) and the `pg_temp` gap. Most are SQL variants applied on top of the fixed lab, sometimes with their own matrix: 30 from the first two rounds, 7 I wrote alongside the four function rules, and 18 from round 3. The rest test hint text, messages and bad input. The suite requires each vulnerable variant to produce exactly the expected findings at Medium and above, no more and no fewer, and each safe variant to produce nothing at Medium or above. One more came from the real-project check below, for 56 in all.
+**Round 4** attacked the table-name rule, which I wrote after round 3. The first version only looked at the `EXECUTE` line itself, and the miss-hunting agent found 8 ways around that, all fixed:
 
-What the agents could not fix is the method itself. `rlscheck` reads policy text with heuristics. It does not run the logic inside helper functions; it scans them for known-dangerous patterns and otherwise prints a `review` line for a person to read. The injection and secret rules are pattern matches on source text, not a data-flow analysis: a value that reaches `EXECUTE` through a table or a dynamically named function can be missed, and a key in an unknown format is found only when its variable name says key, secret, token or password, or when it follows `Bearer`. It cannot see column-level grants, so a column locked that way can still be reported. Storage policies, Edge Functions and client code are out of scope.
+- the query is built in a variable first, or the name passes through a loop variable, `select ... into` or a second variable;
+- the name is glued in with `concat()`, a `format('%I')` piece, or positional `%2$I` after an allow-listed schema;
+- the "guard" is no guard: a check for an empty string, a deny-list that raises on one table, a "list" read from `pg_tables`, or a `case` that only picks a page size;
+- the caller picks the schema through `set_config('search_path', ...)`, or the SQL runs through `query_to_xml()` with no `EXECUTE` at all.
+
+The noise-hunting agent found 7 false alarms, also fixed: a sort direction checked against `('asc', 'desc')` and then reported as a Critical injection, a `case` mapping a kind to a fixed table name, an enum parameter, a table name read from a registry table, an anchored regex check, `<> all(array[...])`, and a column inside `extract(year from %I)` taken for a table. It also caught the bad hint: the injection rule suggested `::regclass`, which is exactly the hole the new rule reports.
+
+Every case became a regression test except two: Storage policies (out of scope) and the `pg_temp` gap. Most are SQL variants applied on top of the fixed lab, sometimes with their own matrix: 30 from the first two rounds, 7 I wrote alongside the first four function rules, 18 from round 3, 2 with the table-name rule and 23 from round 4. The rest test hint text, messages and bad input. The suite requires each vulnerable variant to produce exactly the expected findings at Medium and above, no more and no fewer, and each safe variant to produce nothing at Medium or above. One more came from the real-project check below, for 81 in all.
+
+What the agents could not fix is the method itself. `rlscheck` reads policy text with heuristics. It does not run the logic inside helper functions; it scans them for known-dangerous patterns and otherwise prints a `review` line for a person to read. The injection and secret rules are pattern matches on source text, not a data-flow analysis: a value that reaches `EXECUTE` through a table or a dynamically named function can be missed, and a key in an unknown format is found only when its variable name says key, secret, token or password, or when it follows `Bearer`. Allow-lists are recognised only in common shapes, and a registry table counts as a list without checking that API roles cannot write to it. It cannot see column-level grants, so a column locked that way can still be reported. Storage policies, Edge Functions and client code are out of scope.
 
 ## Running it on a real Supabase project
 
@@ -257,7 +280,7 @@ The SQL Editor also now warns when a statement creates a table without RLS, and 
 5. Every `OR` branch in a policy is safe on its own.
 6. Views use `security_invoker = true`, and `SECURITY DEFINER` functions are either out of the exposed schema or check the caller.
 7. Policies are tested by counting rows as each kind of user, because a blocked read, update or delete is not an error.
-8. No function pastes caller input into `EXECUTE`; values go through `format('%L')` or `USING`, names through `format('%I')`.
+8. No function pastes caller input into `EXECUTE`; values go through `format('%L')` or `USING`, names through `format('%I')`, and a table name from the caller is checked against a fixed list first.
 9. Nothing the API can reach returns other users' rows from `auth.users` or reads `vault.decrypted_secrets`, and no function, view or policy holds a key. Rotate any key that was ever written into SQL, then keep it in Vault (read only by code the API cannot call) or in Edge Function secrets.
 
 ## Limits

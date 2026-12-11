@@ -1,0 +1,89 @@
+object,kind,detail,roles,using_expr,check_expr,permissive
+"(default S)","(grant anon)","USAGE",,,,
+"(default S)","(grant authenticated)","USAGE",,,,
+"(default f)","(grant anon)","EXECUTE",,,,
+"(default f)","(grant authenticated)","EXECUTE",,,,
+"(default r)","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"(default r)","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"admin_settings","(rls)","true",,,,
+"admin_settings","admin_settings: admins only","ALL","{authenticated}","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","(((( SELECT auth.jwt() AS jwt) -> 'app_metadata'::text) ->> 'role'::text) = 'admin'::text)","PERMISSIVE"
+"events","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"events","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"events","(rls)","false",,,,
+"events_id_seq","(grant anon)","USAGE",,,,
+"events_id_seq","(grant authenticated)","USAGE",,,,
+"notes","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"notes","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"notes","(rls)","true",,,,
+"notes","notes: owner only","ALL","{authenticated}","(owner_id = ( SELECT auth.uid() AS uid))","(owner_id = ( SELECT auth.uid() AS uid))","PERMISSIVE"
+"posts","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"posts","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"posts","(rls)","true",,,,
+"posts","posts: author delete","DELETE","{authenticated}","(author_id = ( SELECT auth.uid() AS uid))",,"PERMISSIVE"
+"posts","posts: author insert","INSERT","{authenticated}",,"(author_id = auth.uid())","PERMISSIVE"
+"posts","posts: author update","UPDATE","{authenticated}","(author_id = auth.uid())","(author_id = auth.uid())","PERMISSIVE"
+"posts","posts: public read","SELECT","{anon,authenticated}","true",,"PERMISSIVE"
+"projects","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"projects","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"projects","(rls)","true",,,,
+"projects","projects: team members read","SELECT","{authenticated}","(EXISTS ( SELECT 1
+   FROM team_members m
+  WHERE ((m.team_id = projects.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)))))",,"PERMISSIVE"
+"public.ensure_partition(p_at timestamp with time zone)","(function)","definer;search_path=""""","{anon,authenticated}","
+declare v_name text := 'events_' || to_char(p_at, 'YYYY_MM');
+begin
+  execute format('create table if not exists public.%I partition of public.events for values from (%L) to (%L)',
+    v_name, date_trunc('month', p_at), date_trunc('month', p_at) + interval '1 month');
+end ","void","f"
+"public.h_any(p_table text)","(function)","definer;search_path=""""","{anon,authenticated}","
+declare n bigint; allowed constant text[] := array['posts', 'teams'];
+begin
+  if not (p_table = any (allowed)) then raise exception 'no'; end if;
+  execute format('select count(*) from public.%I', p_table) into n; return n;
+end ","bigint","f"
+"public.h_case(p_table text)","(function)","definer;search_path=""""","{anon,authenticated}","
+declare n bigint;
+begin
+  case p_table when 'posts', 'teams' then null; else raise exception 'no'; end case;
+  execute format('select count(*) from public.%I', p_table) into n; return n;
+end ","bigint","f"
+"public.h_insert_col(p_col text, p_val text)","(function)","definer;search_path=""""","{anon,authenticated}","
+begin
+  execute format('insert into public.posts (title, body, %I) values (''t'', ''b'', $1)', p_col) using p_val;
+end ","void","f"
+"public.h_regclass(p_table text)","(function)","definer;search_path=""""","{anon,authenticated}","
+declare n bigint;
+begin
+  if p_table::regclass not in ('public.posts'::regclass) then raise exception 'no'; end if;
+  execute format('select count(*) from %s', p_table::regclass) into n; return n;
+end ","bigint","f"
+"public.h_select_into(p_col text)","(function)","definer;search_path=""""","{anon,authenticated}","
+declare r text;
+begin
+  execute format('select %I::text from public.posts where author_id = auth.uid() limit 1', p_col) into r; return r;
+end ","text","f"
+"public.h_set_col(p_id uuid, p_col text, p_val text)","(function)","definer;search_path=""""","{anon,authenticated}","
+begin
+  execute format('update public.posts set %I = $1 where id = $2 and author_id = auth.uid()', p_col) using p_val, p_id;
+end ","void","f"
+"team_members","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"team_members","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"team_members","(rls)","true",,,,
+"team_members","team_members: owners add members","INSERT","{authenticated}",,"((role = 'member'::text) AND (EXISTS ( SELECT 1
+   FROM team_members m
+  WHERE ((m.team_id = team_members.team_id) AND (m.user_id = ( SELECT auth.uid() AS uid)) AND (m.role = 'owner'::text)))))","PERMISSIVE"
+"team_members","team_members: read own memberships","SELECT","{authenticated}","(user_id = auth.uid())",,"PERMISSIVE"
+"teams","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"teams","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"teams","(rls)","true",,,,
+"teams","teams: members read","SELECT","{authenticated}","(EXISTS ( SELECT 1
+   FROM team_members m
+  WHERE ((m.team_id = teams.id) AND (m.user_id = auth.uid()))))",,"PERMISSIVE"
+"waitlist","(grant anon)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"waitlist","(grant authenticated)","DELETE,INSERT,MAINTAIN,SELECT,UPDATE",,,,
+"waitlist","(rls)","true",,,,
+"waitlist","waitlist: anyone can sign up","INSERT","{anon,authenticated}",,"true","PERMISSIVE"
+"waitlist_id_seq","(grant anon)","USAGE",,,,
+"waitlist_id_seq","(grant authenticated)","USAGE",,,,
