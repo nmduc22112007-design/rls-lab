@@ -94,7 +94,7 @@ Mức độ được xếp theo tác động và điều kiện khai thác: ai k
 - **Vấn đề:** grant mặc định cho `anon` và `authenticated` gồm TRUNCATE, TRIGGER, REFERENCES và toàn quyền trên sequence. RLS không chặn TRUNCATE. Một phiên SQL chạy dưới role anon có thể xóa sạch mọi bảng, đọc `last_value` của sequence để biết số lượt đăng ký, hoặc `setval` làm hỏng form đăng ký.
 - **Vì sao xếp Low:** PostgREST không phát lệnh TRUNCATE hay gọi hàm trên sequence, nên hiện chưa khai thác được qua API. Đây là gia cố phòng thủ nhiều lớp.
 - **Sửa:** revoke các quyền này, cả trên bảng hiện có lẫn trong default privileges cho bảng tạo sau. Cột identity vẫn tự sinh giá trị bình thường mà không cần quyền trên sequence.
-- **Giới hạn của bản sửa:** `fix.sql` revoke **toàn bộ** quyền trên sequence, kể cả default privileges cho sequence tạo sau. Lab chỉ dùng cột identity nên không sao. Nhưng nếu project có cột `serial`/`bigserial`, insert qua API sẽ hỏng vì `nextval()` cần `USAGE`. Khi đó chỉ revoke `select, update` và giữ `USAGE` (đúng như gợi ý của `rlscheck`).
+- **Giữ `USAGE` trên sequence:** `fix.sql` chỉ revoke `select, update`, vì cột `serial`/`bigserial` cần `USAGE` để gọi `nextval()` khi insert. Bản đầu revoke toàn bộ; dòng này được sửa sau lần kiểm trên Supabase thật, nên lần kiểm đó chạy bản cũ (khác biệt chỉ ở quyền sequence, không ảnh hưởng 6 exploit).
 
 ## Khuyến nghị chưa áp dụng
 
