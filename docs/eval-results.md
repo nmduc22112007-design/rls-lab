@@ -101,6 +101,60 @@ real key is set as its README says); a third leaks which organisations and proje
 They are listed by name only in my private notes, to be reported to the maintainers before anything more is
 published.
 
+## Hold-out run (2026-12-13)
+
+The numbers above were measured on the projects the fixes came from. To get an honest number, `rlscheck` was frozen
+at commit `162d4ff` and run with `--no-matrix` on 15 different projects, with no change to the tool before or after
+measuring.
+
+- **Selection, fixed before looking at results:** GitHub search for Supabase projects, sorted by stars, skipping
+  the first sample, forks and archived repositories. The first 15 whose `supabase/migrations` hold at least 3
+  `create policy` and 3 `create table` were taken (181 candidates were looked at to get them).
+- **Applying:** every project exported. Three applied only in part (about 49%, 27% and 36% of their statements
+  failed in PGlite), so the checker saw an incomplete schema there.
+- **Labelling:** two agents labelled every finding at medium and above independently, and agreed on all 29. Two
+  more agents read the migrations looking for real problems the checker missed. A fifth tried to refute each claimed
+  miss, and confirmed 9 of them. I re-checked the most severe one by hand.
+
+| | Findings | Real | Precision |
+|---|---|---|---|
+| Medium and above | 29 | 24 | 83% |
+| High and Critical | 15 | 10 | 67% |
+| Medium | 14 | 14 | 100% |
+| Medium and above, without the project with the most findings | 13 | 8 | 62% |
+
+The headline 83% is carried by one multi-tenant project with open sign-up. 16 of the 29 findings were there, and its
+always-true write policies were all real. The other 13 findings put precision at 62%.
+
+**False alarms (5 findings):**
+- a table without RLS in a project whose later migration shows Supabase's automatic RLS trigger was active;
+- a definer RPC whose check is a hashed shared secret;
+- two `EXECUTE` calls built from constants stored in a table no API role can write;
+- a definer RPC that only adds 1 to a view counter.
+
+**Misses (9 confirmed, in 3 projects):**
+- 1 critical: a table of plaintext API tokens readable by anon, where those tokens unlock full access through other
+  policies. The checker reported only the always-true delete on that table.
+- 2 high: profile and subscriber emails readable by anon.
+- 6 medium: invitee emails and other users' to-do items readable by anyone; signed-in users can add themselves to
+  any project; the submitter's email is exposed through a public catalogue; an owner can approve their own listing;
+  Storage write policies are tied only to the bucket.
+
+Most misses are reads: `select using (true)` on tables that hold personal data or secrets. Without a matrix the
+checker cannot tell those from a public catalogue, and it stays silent. The Storage policy is outside its scope.
+
+**Recall** on what was found: 24 of 33 real problems, 73%. This is a ceiling, not a measurement. Recall can only be
+lower, because the hunt for misses was done by agents and was not exhaustive.
+
+| Criterion (from the plan) | Target | Hold-out result |
+|---|---|---|
+| No crash, under 10 s | all | met (max 3.2 s, on 8,121 statements) |
+| Precision, medium and above | 80% | met only because one project dominates; 62% without it |
+| Precision, high and critical | 90% | not met: 67% |
+| Recall on real problems | 90% | not met: at most 73% |
+
+Four of the 15 projects have problems that someone could exploit today. They are not named here.
+
 ## Sample size
 
-15 projects, 24 Medium-and-above findings, 3 matrices. Treat every percentage here as a rough signal.
+30 projects in two samples of 15, 53 findings at medium and above, 3 matrices. Treat every percentage here as a rough signal.

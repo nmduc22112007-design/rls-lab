@@ -287,6 +287,8 @@ It never crashed. Of the first 8 High findings, 2 were real. Three false alarms 
 
 Seeded bugs told the other side: 55 of 55 caught at the expected severity, but those are the shapes I wrote rules for. Three of the projects have holes someone could use today; they stay unnamed until their maintainers have been told.
 
+Those numbers came from the projects the fixes were drawn from, so I froze the tool and ran it on 15 more. 10 of 15 High findings were real. At Medium and above it reached 83%, but one project held 16 of the 29 findings; without it, 62%. Agents that read the migrations by hand found 9 real problems it had missed, among them a table of API tokens anyone could read. Most misses were reads of personal data, the shape `--no-matrix` cannot judge.
+
 ## What I would check first in any Supabase app
 
 1. Every table in `public` has RLS on, and you know why each grant to `anon` or `authenticated` exists.
