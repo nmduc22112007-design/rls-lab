@@ -97,6 +97,8 @@ Công cụ chỉ đọc, không kết nối database. Nó đối chiếu file ex
 python cli/rlscheck.py export.csv audit/access-matrix.toml
 ```
 
+Không có matrix thì chạy `python cli/rlscheck.py export.csv --no-matrix`: chỉ chạy các rule không cần matrix (RLS tắt, hàm và view `SECURITY DEFINER`, secret, `user_metadata`, `search_path`, injection, policy ghi luôn đúng). Policy không được so với ý định, nên chỉ coi là lượt rà đầu.
+
 Kết quả là báo cáo Markdown. Exit code: `0` sạch, `1` có phát hiện từ mức `--fail-on` trở lên (mặc định `high`), `2` input sai, `3` lỗi nội bộ. Vì vậy có thể gắn CLI vào CI.
 
 Mức độ: `critical`, `high`, `medium`, `low`, `review` (CLI không tự phán được, ví dụ quyền nằm trong một hàm helper: người phải đọc tay), `info`.
@@ -118,7 +120,9 @@ Những gì CLI kiểm:
 - allow-list hay tên bảng đọc từ một bảng mà API role ghi được: qua policy, khi RLS tắt, qua view, qua column grant, hoặc qua RPC `SECURITY DEFINER` có insert vào bảng đó (High; Low nếu chỉ admin theo app_metadata ghi được); không báo khi enum hay CHECK (`col in ('a', 'b')`) giới hạn cột vào những bảng mà bảng quyền vốn cho chính những người gọi đó đọc;
 - hàm `SECURITY DEFINER` không cố định `search_path`, hoặc có nhưng thiếu `pg_temp` ở cuối trong khi hàm hay helper của nó gọi tên bảng không ghi schema (trong SQL hoặc trong phần literal của chuỗi `EXECUTE`), và helper invoker mà policy gọi tới cũng vậy (Low: che bảng bằng bảng tạm cần phiên SQL trực tiếp).
 
-Kiểm chứng: sáu vòng red-team bằng AI agent. Năm vòng đầu mỗi vòng 2 agent; vòng thứ sáu có 7 agent chia theo mảng, và một agent thứ hai chạy lại từng case của họ. Mỗi case đều đã chạy thật trên PGlite (exploit hoặc chứng minh policy an toàn). Mọi case thành một biến thể trong `cli/tests/variants/` (hiện có 159, SQL áp lên lab đã sửa, kèm matrix riêng nếu cần). `cli/tests/test_rlscheck.py` ghim mức, bảng và lệnh của mọi phát hiện từ mức medium trở lên của từng biến thể lỗi (không ghim câu chữ), và bắt từng biến thể an toàn (dòng đầu `-- SAFE`) không có gì từ mức medium trở lên; biến thể mới chưa có tập kỳ vọng thì test fail. Fixture CSV sinh lại bằng `npm run fixtures`. `test/fixtures.test.mjs` báo lỗi nếu chúng lệch với SQL. `cli/tests/real/` chứa export lấy từ một project Supabase thật (kèm `json2csv.py` để chuyển kết quả `json_agg` của SQL Editor sang CSV).
+Kiểm chứng: sáu vòng red-team bằng AI agent. Năm vòng đầu mỗi vòng 2 agent; vòng thứ sáu có 7 agent chia theo mảng, và một agent thứ hai chạy lại từng case của họ. Mỗi case đều đã chạy thật trên PGlite (exploit hoặc chứng minh policy an toàn). Mọi case thành một biến thể trong `cli/tests/variants/` (hiện có 165, SQL áp lên lab đã sửa, kèm matrix riêng nếu cần). `cli/tests/test_rlscheck.py` ghim mức, bảng và lệnh của mọi phát hiện từ mức medium trở lên của từng biến thể lỗi (không ghim câu chữ), và bắt từng biến thể an toàn (dòng đầu `-- SAFE`) không có gì từ mức medium trở lên; biến thể mới chưa có tập kỳ vọng thì test fail. Fixture CSV sinh lại bằng `npm run fixtures`. `test/fixtures.test.mjs` báo lỗi nếu chúng lệch với SQL. `cli/tests/real/` chứa export lấy từ một project Supabase thật (kèm `json2csv.py` để chuyển kết quả `json_agg` của SQL Editor sang CSV).
+
+Kiểm trên dự án thật: chạy `--no-matrix` trên 15 dự án Supabase mã nguồn mở mà tool chưa từng thấy ([kết quả](docs/eval-results.md), [cách làm](eval/README.md)). Không crash, mỗi dự án dưới 0,3 giây, 6/9 finding High là lỗi thật, nhưng precision từ Medium trở lên chỉ 25%, dưới ngưỡng 80% tôi đặt ra. Mọi finding vẫn cần người đọc; splinter (Security Advisor) và `rlscheck` bắt những thứ khác nhau, nên chạy cả hai.
 
 Giới hạn:
 
