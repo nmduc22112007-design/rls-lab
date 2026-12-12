@@ -938,6 +938,9 @@ class EveryVariant(unittest.TestCase):
         'r13_fn_coalesce_uid': {('high', 'export_notes()', ()), ('high', 'get_notes()', ()), ('medium', 'rpc_log', ())},
         'r13_fn_dollar_quote': {('high', 'count_rows()', ()), ('high', 'dump_table()', ()), ('high', 'peek()', ())},
         'r13_fn_helper_guard_weak': {('high', 'meta_admin_notes()', ()), ('high', 'signed_in_notes()', ())},
+        'r14_fn_nested_signed_in_only': {('high', 'rename_any_project()', ()), ('high', 'rename_any_project_and_touch()', ())},
+        'r14_fn_http_no_check': {('high', 'delete_file()', ()), ('medium', 'ping_webhook()', ())},
+        'r14_nomatrix_true_writes': {('medium', 'guestbook', ()), ('medium', 'members', ())},  # with the lab matrix: not in it
         'r13_fn_helper_log': {('high', 'all_notes_logged()', ()), ('high', 'all_notes_uid()', ()), ('medium', 'rpc_log', ())},
         'r13_fn_jwt_schema': {('high', 'tenant_rows()', ()), ('high', 'tenant_rows_hdr()', ())},
         'r13_fn_lower_guard_loose': {('high', 'count_rows()', ())},
@@ -1015,3 +1018,59 @@ class EveryVariant(unittest.TestCase):
         for name in sorted(n for n, safe in self.variants().items() if safe):
             with self.subTest(name):
                 self.assertEqual(serious(analyze(name)), set())
+
+
+class NoMatrix(unittest.TestCase):
+    """--no-matrix (real-world evaluation): only the rules that do not need the matrix run."""
+
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = rlscheck.main([str(a) for a in argv])
+        return code, out.getvalue()
+
+    def test_matrix_free_rules_still_report(self):
+        found = rlscheck.analyze(rlscheck.load_export(HERE / 'fixtures' / 'lab-vulnerable.csv'), {}, matrix=False)
+        problems = ' '.join(f.problem for f in found)
+        self.assertNotIn('not in the access matrix', problems)
+        self.assertIn('user_metadata', problems)  # a matrix-free rule from the lab
+        self.assertTrue(any(f.severity == 'critical' for f in found))
+
+    def test_cli_flag(self):
+        code, out = self.run_cli(HERE / 'fixtures' / 'lab-fixed.csv', '--no-matrix', '--fail-on', 'never')
+        self.assertEqual(code, 0)
+        self.assertIn('- Matrix: none', out)
+        self.assertNotIn('not in the access matrix', out)
+
+    def test_always_true_write_policies(self):  # real-world eval: splinter's rls_policy_always_true
+        found = rlscheck.analyze(rlscheck.load_export(HERE / 'fixtures' / 'r14_nomatrix_true_writes.csv'), {}, matrix=False)
+        got = {(f.severity, f.table, f.policy) for f in found if 'always true' in f.problem}
+        self.assertEqual(got, {('medium', 'members', 'update members'), ('high', 'guestbook', 'anyone writes'),
+                               ('low', 'guestbook', 'sign'), ('low', 'waitlist', 'waitlist: anyone can sign up')})
+
+    def test_matrix_or_flag_is_required(self):
+        self.assertEqual(exit_code(HERE / 'fixtures' / 'lab-fixed.csv'), 2)
+        self.assertEqual(exit_code(HERE / 'fixtures' / 'lab-fixed.csv', LAB_MATRIX, '--no-matrix'), 2)
+
+
+class RealWorldRound14(unittest.TestCase):
+    """False alarms and a miss found by running --no-matrix on open-source Supabase projects (docs/eval-plan.md)."""
+
+    def worst(self, variant, table):
+        sev = [f.severity for f in analyze(variant) if f.table == table]
+        return min(sev, key=rlscheck.SEVERITIES.index) if sev else None
+
+    def test_membership_helper_after_signed_in_guard(self):
+        self.assertEqual(self.worst('r14_fn_nested_member_check', 'rename_project()'), 'low')
+
+    def test_check_in_a_called_definer_rpc(self):
+        self.assertEqual(self.worst('r14_fn_nested_member_check', 'rename_project_and_touch()'), 'low')
+
+    def test_demo_service_key_is_low(self):
+        got = [f for f in analyze('r14_demo_service_key') if 'JWT' in f.problem]
+        self.assertEqual([f.severity for f in got], ['low'])
+        self.assertIn('supabase-demo', got[0].problem)
+
+    def test_http_call_without_caller_check(self):
+        got = [f for f in analyze('r14_fn_http_no_check') if f.table == 'delete_file()' and f.severity == 'high']
+        self.assertIn('HTTP', got[0].problem)

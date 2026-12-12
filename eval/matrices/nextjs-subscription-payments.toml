@@ -1,0 +1,13 @@
+# Intended access for the Next.js + Stripe subscription starters (vercel/nextjs-subscription-payments), written from their READMEs before reading rlscheck's output.
+[tables.users]
+owner_column = "id"
+select = "owner"
+update = "owner"
+[tables.customers]
+[tables.products]
+select = "anyone"
+[tables.prices]
+select = "anyone"
+[tables.subscriptions]
+owner_column = "user_id"
+select = "owner"

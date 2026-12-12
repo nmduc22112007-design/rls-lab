@@ -1,0 +1,8 @@
+# Intended access for scosman/CMSaasStarter, written from its README before reading rlscheck's output.
+[tables.profiles]
+owner_column = "id"
+select = "owner"
+insert = "owner"
+update = "owner"
+[tables.contact_requests]
+[tables.stripe_customers]

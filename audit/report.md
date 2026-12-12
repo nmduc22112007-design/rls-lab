@@ -111,7 +111,7 @@ Các điểm dưới đây đều do red-team tìm ra, đã chạy thử thật.
 
 ## Đối chiếu tự động bằng `rlscheck`
 
-Bước 3 ở trên giờ chạy được bằng [cli/rlscheck.py](../cli/rlscheck.py), trên file export và [access-matrix.toml](access-matrix.toml). Trên export của schema gốc, CLI ra đúng 6 lỗi như audit thủ công. Trên export sau `fix.sql`, nó không còn gì từ mức medium trở lên. Sáu vòng red-team bằng AI agent (mỗi case đều chạy thật) đã thêm 159 biến thể vào `cli/tests/variants/`, gồm cả case báo sót lẫn case báo nhầm. Test ghim đúng tập phát hiện từ mức medium trở lên của từng biến thể lỗi, và bắt từng biến thể an toàn không có gì từ mức medium trở lên. CLI chỉ đọc text policy nên không thay được bước 3 làm tay: nó giúp không bỏ sót các mẫu lỗi phổ biến.
+Bước 3 ở trên giờ chạy được bằng [cli/rlscheck.py](../cli/rlscheck.py), trên file export và [access-matrix.toml](access-matrix.toml). Trên export của schema gốc, CLI ra đúng 6 lỗi như audit thủ công. Trên export sau `fix.sql`, nó không còn gì từ mức medium trở lên. Sáu vòng red-team bằng AI agent (mỗi case đều chạy thật) đã thêm 159 biến thể vào `cli/tests/variants/` (thêm 6 từ lần kiểm trên 15 dự án thật, xem [eval-results.md](../docs/eval-results.md)), gồm cả case báo sót lẫn case báo nhầm. Test ghim đúng tập phát hiện từ mức medium trở lên của từng biến thể lỗi, và bắt từng biến thể an toàn không có gì từ mức medium trở lên. CLI chỉ đọc text policy nên không thay được bước 3 làm tay: nó giúp không bỏ sót các mẫu lỗi phổ biến.
 
 ## Đối chiếu trên Supabase thật (2026-12-10)
 
@@ -151,11 +151,11 @@ Chi tiết đáng ghi: sau khi sửa, PostgREST trả `200` với 0 dòng chứ 
 ## Kết quả kiểm lại
 
 ```
-npm test  →  178 test Node + 109 test Python, tất cả pass
+npm test  →  186 test Node + 117 test Python, tất cả pass
   9 test exploits (lỗ hổng tồn tại trên schema gốc)
   6 test fix (exploit bị chặn, quyền hợp lệ còn nguyên)
   1 test hardening (TRUNCATE / sequence bị từ chối, đăng ký vẫn chạy)
   1 test rollback (fix + rollback == trạng thái gốc, gồm cả grant)
-  161 test fixture (CSV của CLI khớp với SQL sinh ra nó: lab trước/sau sửa và 159 biến thể)
-  109 test CLI (lab trước/sau sửa, 159 biến thể red-team, export Supabase thật, hint, input sai)
+  167 test fixture (CSV của CLI khớp với SQL sinh ra nó: lab trước/sau sửa và 165 biến thể)
+  117 test CLI (lab trước/sau sửa, 165 biến thể red-team và kiểm thực tế, export Supabase thật, hint, input sai)
 ```

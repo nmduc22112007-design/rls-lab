@@ -1119,11 +1119,17 @@ def secrets_in(text, generic=True):
         seen.add(m.group(0))
         try:
             payload = m.group(1)
-            role = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4))).get('role')
+            claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+            role, iss = claims.get('role'), claims.get('iss')
         except (ValueError, AttributeError):
-            role = None
+            role = iss = None
         if role == 'anon':
             continue  # the anon key ships in every frontend bundle
+        if iss == 'supabase-demo':  # the Supabase CLI's published local key: no hosted project accepts it
+            found.append(('low', f"local-development JWT with role {role or 'unknown'} {_fingerprint(m.group(0))} (iss "
+                                 'supabase-demo: the Supabase CLI publishes it and no hosted project accepts it; a '
+                                 'deployment needs a real key there, so read that from Vault)'))
+            continue
         found.append(('high' if role == 'service_role' else 'medium',
                       f"JWT with role {role or 'unknown'} {_fingerprint(m.group(0))}"
                       + (', which bypasses RLS on every table,' if role == 'service_role' else '')))
@@ -1480,6 +1486,9 @@ def not_filtering(ex, code):
     return rest if WRITES.search(rest) or tables_read(ex, rest) or AUTH_TABLES.search(rest) else code
 
 
+HTTP_CALL = re.compile(r'\b((?:net\.)?http_(?:get|post|put|patch|delete|head)|(?:extensions\.)?http)\s*\(', re.I)
+
+
 def helpers_all(ex, f):
     """Functions f reaches through calls in exported bodies, f itself excluded. Matched by identity and schema (see
     called_functions): a private.x that f calls shares its bare name with public.x (overloads all count)."""
@@ -1629,16 +1638,24 @@ def object_findings(ex, tables, policy_calls):
         guard_only = AUTH_REF.search(filt) and not AUTH_REF.search(SIGNED_IN_GUARD.sub(' ', filt))
         no_check = 'its only check is that the caller is signed in' if guard_only else 'it has no caller check' + (
             ' (auth.uid() only defaults a parameter or is only logged)' if AUTH_REF.search(code) and not AUTH_REF.search(filt) else '')
-        # a helper counts only if it raises, f tests it in a condition, or f reads rows from it: logging auth.uid() checks nothing
-        checked_by = [h for h in helpers if (b := strip_comments(h.body)) and AUTH_REF.search(SIGNED_IN_GUARD.sub(' ', b))
-                      and not USER_META.search(b) and (re.search(r'\braise\s+exception\b', b, re.I) or re.search(
+        # a helper counts only if it raises, f tests it in a condition, or f reads rows from it: logging auth.uid() checks
+        # nothing. Its own helpers count toward its check (a definer RPC that raises unless is_member(...) is true).
+        checked_by = [h for h in helpers if (b := strip_comments(h.body))
+                      and AUTH_REF.search(SIGNED_IN_GUARD.sub(' ', hb := ' '.join([b] + [strip_comments(x.body)
+                                                                                         for x in helpers_all(ex, h)])))
+                      and not USER_META.search(hb) and (re.search(r'\braise\s+exception\b', b, re.I) or re.search(
                           r'(?:\b(?:if|elsif|where|when|and|or|not|in|from|join)\b|(?<![:<>!])=)\s*(?:\(\s*)?(?:select\s+)?'
                           rf'(?:not\s+)?(?:\w+\.)?{re.escape(h.name)}\s*\(', code, re.I))]
         if AUTH_REF.search(filt) and not guard_only:
             severity, why = 'low', 'it reads the caller identity; check that it filters by it'
-        elif checked_by and not guard_only:
+        elif checked_by:  # a signed-in guard often comes first: the helper is the real check
             severity, why = 'low', (f'it checks the caller through {checked_by[0].schema}.{checked_by[0].name}(); '
                                     'confirm that check filters or raises')
+        elif http := HTTP_CALL.search(code):
+            privileged = re.search(r'authorization|apikey|api_key|service_role|secret', code, re.I)
+            severity, why = ('high' if privileged else 'medium'), (
+                f'{no_check} and sends HTTP requests ({http.group(1)}) for any caller'
+                + (', with a credential the function supplies' if privileged else ''))
         elif WRITES.search(filt):
             severity, why = 'high', f'{no_check} and changes data'
         elif read and f.returns != 'boolean':
@@ -1740,7 +1757,8 @@ def narrowed_by(api, p, cmd, spec):
     return None
 
 
-def analyze(ex, tables):
+def analyze(ex, tables, matrix=True):
+    """matrix=False (--no-matrix): tables is empty and only the rules that need no matrix report."""
     out = []
     for t in sorted(ex.rls):
         if not ex.rls[t]:
@@ -1757,7 +1775,7 @@ def analyze(ex, tables):
             else:  # new projects can opt out of automatic API grants
                 out.append(Finding('low', t, '-', [], 'RLS is disabled; the API roles hold no grants on it today, but '
                                    'any later grant exposes every row', fix))
-        if t not in tables:
+        if matrix and t not in tables:
             out.append(Finding('medium', t, '-', [], 'table is not in the access matrix, so it cannot be judged',
                                'Add the table to the matrix.'))
     for t in sorted(set(tables) - set(ex.rls) - set(ex.views)):
@@ -1795,6 +1813,17 @@ def analyze(ex, tables):
                                'restrictive policy: not analysed (it can only narrow what permissive policies allow)'))
             continue
         if spec is None:
+            if not matrix and p.cmd != 'select' and (p.check if p.cmd == 'insert' else p.using) is not None \
+                    and re.sub(r'[()\s]', '', norm(p.check if p.cmd == 'insert' else p.using)).lower() == 'true':
+                anyone = bool(p.roles & ANON_ROLES)
+                writes = ['insert', 'update', 'delete'] if p.cmd == 'all' else [p.cmd]
+                # insert-only is usually a sign-up or contact form; update/delete reach rows other people wrote
+                out.append(Finding('low' if p.cmd == 'insert' else 'high' if anyone else 'medium', p.table, p.name, writes,
+                                   f"write policy is always true: {'anyone with the anon key' if anyone else 'any signed-in account'} "
+                                   f"can {'/'.join(writes)} every row; without a matrix rlscheck cannot tell whether that is "
+                                   'intended (for example an internal tool where every account is staff)',
+                                   'Tie it to the row, e.g. using (owner_id = (select auth.uid())), or add the table '
+                                   'to a matrix that allows it.'))
             continue
         problems = {}
         for cmd in COMMANDS:
@@ -1833,7 +1862,7 @@ def md(s):
 
 def render(findings, export, matrix):
     counts = [f'{n} {s}' for s in SEVERITIES if (n := sum(f.severity == s for f in findings))]
-    lines = ['# rlscheck report', '', f'- Export: `{export}`', f'- Matrix: `{matrix}`',
+    lines = ['# rlscheck report', '', f'- Export: `{export}`', f'- Matrix: `{matrix}`' if matrix else '- Matrix: none (only rules that need no matrix ran)',
              f"- Result: {', '.join(counts) or 'no findings'}", '']
     if findings:
         lines += ['| # | Severity | Table | Policy | Commands | Problem | Fix hint |',
@@ -1850,12 +1879,19 @@ def render(findings, export, matrix):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='rlscheck', description='Check Supabase RLS policies against an access matrix.')
     ap.add_argument('export', help='CSV produced by export-policies.sql')
-    ap.add_argument('matrix', help='access matrix (TOML)')
+    ap.add_argument('matrix', nargs='?', help='access matrix (TOML)')
+    ap.add_argument('--no-matrix', action='store_true',
+                    help='no matrix: run only the rules that do not need one (RLS off, definer functions, secrets, '
+                         'user_metadata, search_path, injection); policies are not judged')
     ap.add_argument('--fail-on', choices=[*SEVERITIES[:5], 'never'], default='high',
                     help='exit 1 when a finding at or above this severity exists (default: high)')
     a = ap.parse_args(argv)
+    if (a.matrix is None) != a.no_matrix:
+        print('rlscheck: give a matrix file or --no-matrix (not both)', file=sys.stderr)
+        return 2
     try:
-        findings = analyze(load_export(a.export), load_matrix(a.matrix))
+        findings = (analyze(load_export(a.export), {}, matrix=False) if a.no_matrix
+                    else analyze(load_export(a.export), load_matrix(a.matrix)))
         report = render(findings, a.export, a.matrix)
         if hasattr(sys.stdout, 'reconfigure'):  # a Windows pipe or file defaults to cp1252: names and paths are UTF-8
             sys.stdout.reconfigure(encoding='utf-8')
