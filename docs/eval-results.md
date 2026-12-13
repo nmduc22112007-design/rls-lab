@@ -155,6 +155,64 @@ lower, because the hunt for misses was done by agents and was not exhaustive.
 
 Four of the 15 projects have problems that someone could exploit today. They are not named here.
 
+## Third sample (2026-12-13)
+
+After the hold-out run, one rule was added for its most common miss: `select using (true)` on tables whose column
+names look like secrets or personal data (commit `35593bc`). The tool was then frozen at that commit and run with
+`--no-matrix` on 15 more projects, picked by the same rule, skipping every project already looked at (198
+candidates).
+
+- **Applying:** all 15 exported, with at most 5 failed statements per project. Slowest check 1.2 s.
+- **Labelling:** same method as the hold-out run. Two agents agreed on 20 of 22 findings. I settled the other two by
+  reading the migrations, and counted both as false alarms. Two agents hunted for misses and a fifth tried to refute
+  them; all 9 claimed misses survived.
+
+| | Findings | Real | Precision |
+|---|---|---|---|
+| Medium and above | 22 | 6 | 27% |
+| High and Critical | 19 | 6 | 32% |
+| Medium | 3 | 0 | 0% |
+| Medium and above, without the project with the most findings | 15 | 6 | 40% |
+
+**Real (6):** four definer RPCs that add, remove or grant credits for any workspace without checking the caller, one
+that drains another user's credits, and a users table without RLS (emails, Stripe ids, subscription level).
+
+**False alarms (16):**
+- 9 definer RPCs that do what the app shows publicly: leaderboard and site statistics, a newsletter sign-up, a
+  public profile search, the project URL;
+- 2 definer RPCs for an intended anonymous flow (joining a public interview, or an invite checked by a secret token);
+- 1 definer RPC that trusts a caller-supplied user id, but needs two UUIDs that nothing in the schema exposes;
+- 2 `EXECUTE` calls whose table names come from a constant list through `format('%I')`, with every argument bound;
+- 1 `update using (true)`. Postgres also applies the select policies when an UPDATE has a WHERE clause, and here
+  select is limited to the owner, so a stranger reaches no rows. The checker does not model this;
+- 1 hit of the new rule: a contact address that users publish on purpose for a public hiring page.
+
+**Misses (9 confirmed, in 6 projects):**
+- 4 Storage policies tied only to the bucket, including one `for all` on `storage.buckets`. Out of the checker's scope;
+- 2 owners who can raise their own credit balance (update policy tied to the owner, no column limit);
+- 1 secret invite token readable by anon through a policy that is not literally `true`
+  (`token is not null or ...`);
+- 1 insert into any running session's messages;
+- 1 account email copied into a public `username` column, which the column-name rule cannot see.
+
+**Recall** on what was found: 6 of 15, 40% at most. Without the Storage misses, 6 of 11.
+
+The new rule fired once, on a false alarm, and caught nothing real here. On the hold-out projects it would have
+reported 7 findings, all real, but that sample is where the rule came from, so it does not count.
+
+| Criterion (from the plan) | Target | Third sample |
+|---|---|---|
+| No crash, under 10 s | all | met (max 1.2 s) |
+| Precision, medium and above | 80% | not met: 27% |
+| Precision, high and critical | 90% | not met: 32% |
+| Recall on real problems | 90% | not met: at most 40% |
+
+Across three samples the precision of definer-RPC findings swings with how the project is written: most are either
+real privilege bugs or deliberate public endpoints, and names and grants alone cannot tell them apart. The checker
+stays a first pass that points a reviewer at functions and tables to read, not a verdict.
+
+Seven of the 15 projects have problems that someone could exploit today. They are not named here.
+
 ## Sample size
 
-30 projects in two samples of 15, 53 findings at medium and above, 3 matrices. Treat every percentage here as a rough signal.
+45 projects in three samples of 15, 75 findings at medium and above, 3 matrices. Treat every percentage here as a rough signal.

@@ -289,6 +289,8 @@ Seeded bugs told the other side: 55 of 55 caught at the expected severity, but t
 
 Those numbers came from the projects the fixes were drawn from, so I froze the tool and ran it on 15 more. 10 of 15 High findings were real. At Medium and above it reached 83%, but one project held 16 of the 29 findings; without it, 62%. Agents that read the migrations by hand found 9 real problems it had missed, among them a table of API tokens anyone could read. Most misses were reads of personal data, the shape `--no-matrix` cannot judge.
 
+So I added a rule for exactly that shape, froze the tool again, and ran it on a third set of 15. It did worse: 6 of 19 High findings were real, 32%, and the new rule fired once, on a contact address users publish on purpose. Most false alarms were definer functions that are meant to be public, such as leaderboard statistics and newsletter sign-ups; nothing in a schema says which ones are. The misses were Storage policies tied only to the bucket and owners who can raise their own credit balance. The lesson I take from three samples: a rule tuned on one sample tells you little about the next one, and only a matrix written by someone who knows the app makes the output trustworthy.
+
 ## What I would check first in any Supabase app
 
 1. Every table in `public` has RLS on, and you know why each grant to `anon` or `authenticated` exists.
