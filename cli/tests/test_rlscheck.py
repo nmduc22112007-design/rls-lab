@@ -941,6 +941,7 @@ class EveryVariant(unittest.TestCase):
         'r14_fn_nested_signed_in_only': {('high', 'rename_any_project()', ()), ('high', 'rename_any_project_and_touch()', ())},
         'r14_fn_http_no_check': {('high', 'delete_file()', ()), ('medium', 'ping_webhook()', ())},
         'r14_nomatrix_true_writes': {('medium', 'guestbook', ()), ('medium', 'members', ())},  # with the lab matrix: not in it
+        'r16_nomatrix_true_writes_hidden': {('medium', t, ()) for t in ('board', 'jobs', 'sessions')},  # not in the lab matrix
         'r15_nomatrix_open_reads': {("medium", t, ()) for t in ('api_keys', 'contacts', 'invites', 'listings', 'people', 'staff')},  # not in the lab matrix
         'r13_fn_helper_log': {('high', 'all_notes_logged()', ()), ('high', 'all_notes_uid()', ()), ('medium', 'rpc_log', ())},
         'r13_fn_jwt_schema': {('high', 'tenant_rows()', ()), ('high', 'tenant_rows_hdr()', ())},
@@ -1048,6 +1049,15 @@ class NoMatrix(unittest.TestCase):
         got = {(f.severity, f.table, f.policy) for f in found if 'always true' in f.problem}
         self.assertEqual(got, {('medium', 'members', 'update members'), ('high', 'guestbook', 'anyone writes'),
                                ('low', 'guestbook', 'sign'), ('low', 'waitlist', 'waitlist: anyone can sign up')})
+
+    def test_always_true_writes_only_reach_readable_rows(self):  # third sample: select policies apply to filtered writes
+        found = rlscheck.analyze(rlscheck.load_export(HERE / 'fixtures' / 'r16_nomatrix_true_writes_hidden.csv'), {}, matrix=False)
+        got = {(f.severity, f.table, f.policy) for f in found if 'always true' in f.problem}
+        self.assertEqual(got, {('low', 'sessions', 'anyone updates'), ('low', 'sessions', 'anyone deletes'),
+                               ('low', 'jobs', 'workers update'), ('medium', 'board', 'anyone edits'),
+                               ('low', 'waitlist', 'waitlist: anyone can sign up')})
+        low = next(f for f in found if f.policy == 'anyone updates')
+        self.assertIn('select', low.problem)
 
     def test_open_reads_of_sensitive_columns(self):  # hold-out eval: the most common miss
         found = rlscheck.analyze(rlscheck.load_export(HERE / 'fixtures' / 'r15_nomatrix_open_reads.csv'), {}, matrix=False)

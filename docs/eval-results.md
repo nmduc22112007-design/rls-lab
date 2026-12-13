@@ -213,6 +213,14 @@ stays a first pass that points a reviewer at functions and tables to read, not a
 
 Seven of the 15 projects have problems that someone could exploit today. They are not named here.
 
+### After the third sample
+
+One false alarm above, `update using (true)` on a table whose select policy is owner-only, was a modelling gap: Postgres
+also applies the select policies to an UPDATE or DELETE with a WHERE clause, and Supabase rejects one without. The
+checker now reports an always-true update or delete as low when every select policy for those roles is tied to the
+caller (`auth.uid()` or `auth.jwt()`), or when there is none. Re-running all 45 projects changed exactly that one
+finding. It came from this sample, so it is not a new measurement.
+
 ## Sample size
 
 45 projects in three samples of 15, 75 findings at medium and above, 3 matrices. Treat every percentage here as a rough signal.

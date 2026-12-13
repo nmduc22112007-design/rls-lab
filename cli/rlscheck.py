@@ -1393,6 +1393,26 @@ def col_writers(ex, t, privs=frozenset({'INSERT', 'UPDATE'})):
     return out
 
 
+def expand_roles(roles):
+    return ({'anon', 'authenticated'} if 'public' in roles else set()) | (roles & {'anon', 'authenticated'})
+
+
+CALLER = re.compile(r'auth\s*\.\s*(uid|jwt)\s*\(', re.I)
+
+
+def others_rows_readable(api, p):
+    """Roles of write policy p that some select policy on the same table lets see rows it does not tie to the caller.
+    Postgres applies select policies to an UPDATE/DELETE that reads columns (its WHERE), so other roles reach nothing.
+    shortcut: any select expression without auth.uid()/auth.jwt() counts as showing other people's rows, which keeps
+    membership helpers at the old severity; upgrade if helpers are resolved here."""
+    out = set()
+    for q in api:
+        if q.table == p.table and q.permissive and q.cmd in ('select', 'all') and q.using is not None \
+                and not CALLER.search(norm(q.using)):
+            out |= expand_roles(q.roles)
+    return out & expand_roles(p.roles)
+
+
 SECRET_WORDS = {'secret', 'token', 'password', 'passwd', 'apikey'}
 SECRET_PAIRS = {('api', 'key'), ('private', 'key'), ('access', 'key'), ('secret', 'key')}
 PERSONAL_WORDS = {'email', 'phone', 'mobile', 'ssn', 'dob'}
@@ -1868,13 +1888,20 @@ def analyze(ex, tables, matrix=True):
                 out += open_read_findings(ex, p)
             if not matrix and p.cmd != 'select' and (p.check if p.cmd == 'insert' else p.using) is not None \
                     and re.sub(r'[()\s]', '', norm(p.check if p.cmd == 'insert' else p.using)).lower() == 'true':
-                anyone = bool(p.roles & ANON_ROLES)
                 writes = ['insert', 'update', 'delete'] if p.cmd == 'all' else [p.cmd]
+                reach = expand_roles(p.roles) if p.cmd in ('all', 'insert') else others_rows_readable(api, p)
+                anyone = 'anon' in reach if p.cmd != 'insert' else bool(p.roles & ANON_ROLES)
+                hidden = '' if reach else (
+                    ', but today it reaches only rows the caller can already see: an update or delete with a WHERE '
+                    'clause also has to pass the select policies, and Supabase rejects one without a WHERE. It opens up '
+                    'as soon as a select policy shows other people\'s rows')
                 # insert-only is usually a sign-up or contact form; update/delete reach rows other people wrote
-                out.append(Finding('low' if p.cmd == 'insert' else 'high' if anyone else 'medium', p.table, p.name, writes,
-                                   f"write policy is always true: {'anyone with the anon key' if anyone else 'any signed-in account'} "
-                                   f"can {'/'.join(writes)} every row; without a matrix rlscheck cannot tell whether that is "
-                                   'intended (for example an internal tool where every account is staff)',
+                sev = 'low' if p.cmd == 'insert' or not reach else 'high' if anyone else 'medium'
+                who = 'anyone with the anon key' if bool(p.roles & ANON_ROLES) and (anyone or not reach) else 'any signed-in account'
+                out.append(Finding(sev, p.table, p.name, writes,
+                                   f"write policy is always true for {who}{hidden}" if hidden else f"write policy is always true: {who} can {'/'.join(writes)} every row; without a "
+                                   'matrix rlscheck cannot tell whether that is intended (for example an internal tool where '
+                                   'every account is staff)',
                                    'Tie it to the row, e.g. using (owner_id = (select auth.uid())), or add the table '
                                    'to a matrix that allows it.'))
             continue
