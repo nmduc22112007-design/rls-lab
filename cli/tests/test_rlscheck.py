@@ -941,6 +941,7 @@ class EveryVariant(unittest.TestCase):
         'r14_fn_nested_signed_in_only': {('high', 'rename_any_project()', ()), ('high', 'rename_any_project_and_touch()', ())},
         'r14_fn_http_no_check': {('high', 'delete_file()', ()), ('medium', 'ping_webhook()', ())},
         'r14_nomatrix_true_writes': {('medium', 'guestbook', ()), ('medium', 'members', ())},  # with the lab matrix: not in it
+        'r15_nomatrix_open_reads': {("medium", t, ()) for t in ('api_keys', 'contacts', 'invites', 'listings', 'people', 'staff')},  # not in the lab matrix
         'r13_fn_helper_log': {('high', 'all_notes_logged()', ()), ('high', 'all_notes_uid()', ()), ('medium', 'rpc_log', ())},
         'r13_fn_jwt_schema': {('high', 'tenant_rows()', ()), ('high', 'tenant_rows_hdr()', ())},
         'r13_fn_lower_guard_loose': {('high', 'count_rows()', ())},
@@ -1047,6 +1048,15 @@ class NoMatrix(unittest.TestCase):
         got = {(f.severity, f.table, f.policy) for f in found if 'always true' in f.problem}
         self.assertEqual(got, {('medium', 'members', 'update members'), ('high', 'guestbook', 'anyone writes'),
                                ('low', 'guestbook', 'sign'), ('low', 'waitlist', 'waitlist: anyone can sign up')})
+
+    def test_open_reads_of_sensitive_columns(self):  # hold-out eval: the most common miss
+        found = rlscheck.analyze(rlscheck.load_export(HERE / 'fixtures' / 'r15_nomatrix_open_reads.csv'), {}, matrix=False)
+        got = {(f.severity, f.table, f.policy) for f in found if 'readable' in f.problem}
+        self.assertEqual(got, {('high', 'api_keys', 'read keys'), ('medium', 'people', 'public profiles'),
+                               ('low', 'staff', 'staff directory')})
+        keys = next(f for f in found if f.table == 'api_keys' and 'readable' in f.problem)
+        self.assertIn('short_token', keys.problem)
+        self.assertIn('token', keys.problem)
 
     def test_matrix_or_flag_is_required(self):
         self.assertEqual(exit_code(HERE / 'fixtures' / 'lab-fixed.csv'), 2)
