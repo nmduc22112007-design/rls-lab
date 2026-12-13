@@ -1393,6 +1393,56 @@ def col_writers(ex, t, privs=frozenset({'INSERT', 'UPDATE'})):
     return out
 
 
+SECRET_WORDS = {'secret', 'token', 'password', 'passwd', 'apikey'}
+SECRET_PAIRS = {('api', 'key'), ('private', 'key'), ('access', 'key'), ('secret', 'key')}
+PERSONAL_WORDS = {'email', 'phone', 'mobile', 'ssn', 'dob'}
+PERSONAL_PAIRS = {('birth', 'date'), ('date', 'birth')}
+# words that make a column a flag, counter or label about the data rather than the data itself
+NOT_DATA = {'count', 'counts', 'limit', 'limits', 'usage', 'used', 'type', 'types', 'kind', 'expires', 'expiry',
+            'expiration', 'at', 'id', 'ids', 'verified', 'confirmed', 'enabled', 'is', 'has', 'max', 'min', 'total',
+            'cost', 'price', 'prefix', 'hint', 'length', 'status', 'provider', 'opt', 'consent', 'visible', 'public'}
+
+
+def sensitive_kind(col):
+    """'secret', 'personal' or None for a column name like api_key, user_email or token_count."""
+    words = re.findall(r'[a-z]+', re.sub(r'(?<=[a-z])(?=[A-Z])', '_', col).lower())
+    if not words or set(words) & NOT_DATA:
+        return None
+    pairs = set(zip(words, words[1:]))
+    if set(words) & SECRET_WORDS or pairs & SECRET_PAIRS:
+        return 'secret'
+    if set(words) & PERSONAL_WORDS or pairs & PERSONAL_PAIRS:
+        return 'personal'
+    return None
+
+
+def open_read_findings(ex, p):
+    """--no-matrix: a select policy that is always true on a table with secret or personal columns those roles can
+    read. Without a matrix a public catalogue looks the same, so only the column names decide."""
+    roles = {'anon', 'authenticated'} if p.roles & ANON_ROLES else p.roles & {'authenticated'}
+    readable = {}
+    for role in roles:
+        if any(o == p.table and g in (role, 'public') and 'SELECT' in privs for o, g, privs in ex.grants):
+            cols = {c for (t, c) in ex.columns if t == p.table}
+        else:
+            cols = {c for o, c, g, privs in ex.col_grants if o == p.table and g in (role, 'public') and 'SELECT' in privs}
+        for c in cols:
+            if k := sensitive_kind(c):
+                readable.setdefault(c, (k, set()))[1].add(role)
+    if not readable:
+        return []
+    anyone = any('anon' in r for _, r in readable.values())
+    secret = any(k == 'secret' for k, _ in readable.values())
+    sev = ('high' if secret else 'medium') if anyone else ('medium' if secret else 'low')
+    who = 'anyone with the anon key' if anyone else 'any signed-in account'
+    cols = ', '.join(sorted(readable))
+    return [Finding(sev, p.table, p.name, ['select'],
+                    f'select policy is always true and {cols} {"look like secrets" if secret and len(readable) > 1 else "looks like a secret" if secret else "look like personal data" if len(readable) > 1 else "looks like personal data"}: '
+                    f'readable by {who} for every row; without a matrix rlscheck cannot tell whether that is intended',
+                    'Limit the policy to the row owner or members, or grant select on the safe columns only '
+                    '(grant select (id, name) on ... to anon); store secrets hashed.')]
+
+
 LITERAL = r"'(?:[^']|'')*'(?:::[\w ]+)?"
 
 
@@ -1813,6 +1863,9 @@ def analyze(ex, tables, matrix=True):
                                'restrictive policy: not analysed (it can only narrow what permissive policies allow)'))
             continue
         if spec is None:
+            if not matrix and p.cmd in ('select', 'all') and p.using is not None \
+                    and re.sub(r'[()\s]', '', norm(p.using)).lower() == 'true':
+                out += open_read_findings(ex, p)
             if not matrix and p.cmd != 'select' and (p.check if p.cmd == 'insert' else p.using) is not None \
                     and re.sub(r'[()\s]', '', norm(p.check if p.cmd == 'insert' else p.using)).lower() == 'true':
                 anyone = bool(p.roles & ANON_ROLES)
