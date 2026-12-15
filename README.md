@@ -6,7 +6,7 @@ A **deliberately vulnerable** Supabase schema for practising Row Level Security 
 - a sample audit (`audit/`) with a fix script and a rollback;
 - `rlscheck`, a read-only CLI that compares a project's policies with the access it was meant to have.
 
-> ⚠️ Fake data only. Never deploy this next to real users or real data. For learning and portfolio use.
+> ⚠️ For learning and portfolio use.
 
 **Use it only on projects you own**, or where the owner has agreed in writing. `rlscheck` reads an export the owner runs themselves and never connects to a database. The exploit script in `test/rest/` sends real requests: point it only at a throwaway project of your own, never at someone else's app and never at production.
 
