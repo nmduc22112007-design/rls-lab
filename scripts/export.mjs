@@ -15,6 +15,7 @@ export async function exportCsv(files) {
   let res
   try {
     await db.exec(own('../test/supabase-shim.sql'))
+    await db.exec(`set rls_lab.i_understand = 'yes'`) // opt in to the lab schema's load guard (harmless for other files)
     for (const f of files) await db.exec(readFileSync(f, 'utf8'))
     res = (await db.exec(own('../audit/export-policies.sql'))).at(-1)
   } finally {
