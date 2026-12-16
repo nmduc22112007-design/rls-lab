@@ -98,8 +98,8 @@ precision of the policy rules on real code; the lab and the 159 variants remain 
 Three projects have problems an attacker could use today: anyone with the anon key can rewrite other users' rows and
 read and write every conversation in one; anyone can delete any Storage object through an RPC in another (once the
 real key is set as its README says); a third leaks which organisations and projects any user belongs to (ids only).
-They are listed by name only in my private notes, to be reported to the maintainers before anything more is
-published.
+They are listed by name only in my private notes. They are being disclosed privately to the maintainers, and
+nothing identifying a project will be published until each has had a reasonable time to fix it.
 
 ## Hold-out run (2026-12-13)
 
