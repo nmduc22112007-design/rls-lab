@@ -4,7 +4,7 @@ A **deliberately vulnerable** Supabase schema for practising Row Level Security 
 
 - tests that prove each bug can be exploited;
 - a sample audit (`audit/`) with a fix script and a rollback;
-- `rlscheck`, a read-only CLI that compares a project's policies with the access it was meant to have.
+- `rlscheck`, a read-only static screener that compares a project's policies with the access it was meant to have.
 
 > ⚠️ For learning and portfolio use.
 
