@@ -4,7 +4,7 @@ English: [README.md](README.md).
 
 Schema Supabase **cố ý có lỗ hổng** để luyện audit Row Level Security (RLS), kèm test chứng minh từng lỗi khai thác được.
 
-> ⚠️ Chỉ dùng dữ liệu giả. Không deploy cạnh người dùng hay dữ liệu thật. Chỉ dùng để học và làm portfolio.
+> ⚠️ Chỉ dùng để học và làm portfolio.
 
 **Chỉ dùng trên project của chính bạn**, hoặc khi chủ project đã đồng ý bằng văn bản. `rlscheck` đọc file export do chủ project tự chạy và không bao giờ kết nối tới database. Script exploit trong `test/rest/` gửi request thật: chỉ chạy nó trên một project thử nghiệm của bạn, không bao giờ trên app của người khác hay môi trường production.
 
