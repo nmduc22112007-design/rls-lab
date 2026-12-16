@@ -2,6 +2,16 @@
 -- FAKE DATA ONLY. Never deploy this next to real users or real data.
 -- Each "BUG-n" comment marks an intentional flaw. "Intended" states the access the app was supposed to have.
 
+-- GUARD: refuse to apply unless the loader has explicitly opted in, so a stray
+-- `supabase db push` against a real project aborts instead of installing these holes.
+-- The lab's own loaders set this; a plain db push does not.
+do $$
+begin
+  if current_setting('rls_lab.i_understand', true) is distinct from 'yes' then
+    raise exception 'rls-lab is a DELIBERATELY VULNERABLE schema; do not apply it with supabase db push. To load it on purpose run first:  set rls_lab.i_understand = ''yes'';';
+  end if;
+end $$;
+
 -------------------------------------------------------------------------------
 -- Archetype 1: owner-only. Intended: only the author can read or change a note.
 -------------------------------------------------------------------------------

@@ -19,6 +19,7 @@ export const ALPHA = 'aaaaaaaa-0000-0000-0000-000000000001'
 // extra: more SQL files (relative to test/) applied after the seed, e.g. the audit fix.
 export async function freshDb(...extra) {
   const db = new PGlite()
+  await db.exec(`set rls_lab.i_understand = 'yes'`) // opt in to the deliberately vulnerable lab schema
   for (const f of [...BASE, ...extra]) await db.exec(sql(f))
   return db
 }
