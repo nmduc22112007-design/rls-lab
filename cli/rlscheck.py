@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""rlscheck: static audit of Supabase RLS policies against an intended access matrix.
+"""rlscheck: static screener for Supabase RLS policies, checked against an intended access matrix.
+
+A screening aid for a human reviewer, not a complete audit: it matches policy text, it does not
+evaluate who can actually read or write each row. Every finding needs checking, and a clean result
+does not prove a project safe (it cannot see Storage, Edge Functions or client code; measured
+precision and recall are in docs/eval-results.md).
 
 Read-only by design: it never connects to a database. Inputs:
   1. the CSV produced by audit/export-policies.sql (the project owner runs it and sends the file);
